@@ -1,0 +1,3138 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Đổ Màu Vào Ống Nghiệm</title>
+  <script src="https://www.youtube.com/game_api/v1"></script>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #0b1224;
+      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      overscroll-behavior: none;
+    }
+    #gameCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      outline: none;
+    }
+    #safeProbe {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 0;
+      height: 0;
+      visibility: hidden;
+      pointer-events: none;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-right: env(safe-area-inset-right, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      padding-left: env(safe-area-inset-left, 0px);
+    }
+  </style>
+</head>
+<body>
+  <div id="safeProbe" aria-hidden="true"></div>
+  <canvas id="gameCanvas" tabindex="0" aria-label="Đổ Màu Vào Ống Nghiệm"></canvas>
+
+  <script>
+    (() => {
+      'use strict';
+
+      // =========================================================================
+      // 1. CONSTANTS & YOUTUBE PLAYABLES ENVIRONMENT
+      // =========================================================================
+      const HAS_YT = typeof ytgame !== 'undefined';
+      const IN_YT = HAS_YT && Boolean(ytgame.IN_PLAYABLES_ENV);
+      const SAVE_KEY = 'color_sort_yt_save_v1';
+      const MAX_SAVE_BYTES = 3 * 1024 * 1024; // 3 MiB
+      const TUBE_CAPACITY = 4;
+      const TOTAL_LEVELS = 30;
+      const POUR_LOCK_DURATION = 0.25; // Exact 250ms input lock during pour
+
+      const COLOR_PALETTE = [
+        { name: 'Đỏ',         top: '#ff5272', mid: '#f0294d', bot: '#b81134', glow: 'rgba(255, 65, 100, 0.55)',  symbol: 'circle',   symColor: 'rgba(255,255,255,0.82)' },
+        { name: 'Xanh dương', top: '#4fa3ff', mid: '#267dff', bot: '#0e4ec2', glow: 'rgba(55, 138, 255, 0.55)',  symbol: 'triangle', symColor: 'rgba(255,255,255,0.82)' },
+        { name: 'Xanh lá',    top: '#3be87e', mid: '#17c259', bot: '#0a8739', glow: 'rgba(30, 214, 102, 0.55)',  symbol: 'square',   symColor: 'rgba(255,255,255,0.82)' },
+        { name: 'Vàng',       top: '#ffe259', mid: '#f5be18', bot: '#c28600', glow: 'rgba(255, 206, 40, 0.55)',  symbol: 'star',     symColor: 'rgba(65,42,0,0.72)' },
+        { name: 'Tím',        top: '#bc75ff', mid: '#9842f5', bot: '#631ab8', glow: 'rgba(162, 82, 255, 0.55)',  symbol: 'diamond',  symColor: 'rgba(255,255,255,0.82)' },
+        { name: 'Cam',        top: '#ff9647', mid: '#ff6f0f', bot: '#bd4400', glow: 'rgba(255, 122, 33, 0.55)',  symbol: 'plus',     symColor: 'rgba(255,255,255,0.86)' },
+        { name: 'Ngọc',       top: '#38f5e8', mid: '#00cbbd', bot: '#008c82', glow: 'rgba(0, 224, 210, 0.55)',   symbol: 'wave',     symColor: 'rgba(0,48,46,0.75)' },
+        { name: 'Hồng',       top: '#ff7ec1', mid: '#f2469f', bot: '#b31b6d', glow: 'rgba(255, 92, 175, 0.55)',  symbol: 'ring',     symColor: 'rgba(255,255,255,0.86)' },
+        { name: 'Chanh',      top: '#bdf542', mid: '#8fd117', bot: '#5c9100', glow: 'rgba(160, 228, 30, 0.55)',  symbol: 'hexagon',  symColor: 'rgba(26,48,0,0.75)' },
+        { name: 'Trắng',      top: '#ffffff', mid: '#dce5f0', bot: '#a6b6cc', glow: 'rgba(226, 236, 248, 0.55)', symbol: 'cross',    symColor: 'rgba(30,48,78,0.75)' }
+      ];
+
+      // =========================================================================
+      // 2. SDK STATE, PERSISTENCE & PAUSE/RESUME
+      // =========================================================================
+      let isDataLoaded = false;
+      let canCloudSave = false;
+      let firstFrameSent = false;
+      let gameReadySent = false;
+      let isPaused = false;
+      let ytAudioEnabled = HAS_YT && ytgame.system && typeof ytgame.system.isAudioEnabled === 'function'
+        ? Boolean(ytgame.system.isAudioEnabled())
+        : true;
+
+      let highScore = 0;
+      let unlockedLevel = 1;
+      let levelBestScores = {};
+      let userSoundEnabled = true;
+      let symbolsEnabled = true;
+
+      let rafId = null;
+      let lastTime = performance.now();
+      const resumeCallbacks = [];
+
+      function computeTotalScore() {
+        let sum = 0;
+        for (let i = 1; i <= TOTAL_LEVELS; i++) {
+          const val = Number(levelBestScores[String(i)] || 0);
+          if (Number.isFinite(val) && val > 0) {
+            sum += Math.floor(val);
+          }
+        }
+        return Math.floor(sum);
+      }
+
+      function applyLoadedSaveObject(obj) {
+        if (!obj || typeof obj !== 'object') return;
+        const savedHigh = Math.floor(Number(obj.highScore) || 0);
+        const savedUnlocked = Math.floor(Number(obj.unlockedLevel) || 1);
+        unlockedLevel = Math.max(1, Math.min(TOTAL_LEVELS, savedUnlocked));
+
+        const cleanedScores = {};
+        if (obj.levelBestScores && typeof obj.levelBestScores === 'object') {
+          for (let i = 1; i <= TOTAL_LEVELS; i++) {
+            const raw = Number(obj.levelBestScores[String(i)]);
+            if (Number.isFinite(raw) && raw > 0) {
+              cleanedScores[String(i)] = Math.floor(raw);
+            }
+          }
+        }
+        levelBestScores = cleanedScores;
+        highScore = Math.max(0, savedHigh, computeTotalScore());
+
+        if (typeof obj.soundEnabled === 'boolean') {
+          userSoundEnabled = obj.soundEnabled;
+        }
+        if (typeof obj.symbolsEnabled === 'boolean') {
+          symbolsEnabled = obj.symbolsEnabled;
+        }
+      }
+
+      function buildSaveJson() {
+        const payload = {
+          highScore: Math.floor(highScore),
+          unlockedLevel: Math.floor(unlockedLevel),
+          levelBestScores: levelBestScores,
+          soundEnabled: Boolean(userSoundEnabled),
+          symbolsEnabled: Boolean(symbolsEnabled)
+        };
+        return JSON.stringify(payload);
+      }
+
+      function utf8ByteLength(str) {
+        if (typeof TextEncoder !== 'undefined') {
+          return new TextEncoder().encode(str).length;
+        }
+        return str.length;
+      }
+
+      function saveGameData() {
+        if (!isDataLoaded || !canCloudSave) return;
+        const jsonStr = buildSaveJson();
+        if (utf8ByteLength(jsonStr) > MAX_SAVE_BYTES) return;
+        if (IN_YT) {
+          try {
+            const res = ytgame.game.saveData(jsonStr);
+            if (res && typeof res.catch === 'function') {
+              res.catch(() => {});
+            }
+          } catch (_) {}
+        } else {
+          try {
+            localStorage.setItem(SAVE_KEY, jsonStr);
+          } catch (_) {}
+        }
+      }
+
+      function submitScoreAndSave(prevHigh) {
+        if (highScore > prevHigh) {
+          highScore = Math.floor(highScore);
+          saveGameData();
+          if (IN_YT && canCloudSave && ytgame.engagement && typeof ytgame.engagement.sendScore === 'function') {
+            try {
+              const p = ytgame.engagement.sendScore({ value: highScore });
+              if (p && typeof p.catch === 'function') {
+                p.catch(() => {});
+              }
+            } catch (_) {}
+          }
+        } else {
+          saveGameData();
+        }
+      }
+
+      function waitAnimationFrames(count) {
+        return new Promise((resolve) => {
+          let n = 0;
+          function tick() {
+            if (isPaused) {
+              resumeCallbacks.push(tick);
+              return;
+            }
+            n++;
+            if (n >= count) resolve();
+            else requestAnimationFrame(tick);
+          }
+          if (isPaused) resumeCallbacks.push(tick);
+          else requestAnimationFrame(tick);
+        });
+      }
+
+      async function loadGameData() {
+        if (!IN_YT) {
+          try {
+            const raw = localStorage.getItem(SAVE_KEY);
+            if (raw && raw.trim() !== '') {
+              applyLoadedSaveObject(JSON.parse(raw));
+            }
+          } catch (_) {}
+          isDataLoaded = true;
+          canCloudSave = true;
+          return;
+        }
+
+        const maxRetries = 2;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          try {
+            const dataStr = await ytgame.game.loadData();
+            if (typeof dataStr === 'string' && dataStr.trim() !== '') {
+              try {
+                applyLoadedSaveObject(JSON.parse(dataStr));
+              } catch (_) {
+                // Corrupted JSON handled safely without crashing
+              }
+            }
+            isDataLoaded = true;
+            canCloudSave = true;
+            return;
+          } catch (_) {
+            if (attempt < maxRetries) {
+              await waitAnimationFrames(14);
+            }
+          }
+        }
+        // Failed after retries: enter menu safely, keep canCloudSave false
+        isDataLoaded = true;
+        canCloudSave = false;
+      }
+
+      // =========================================================================
+      // 3. WEB AUDIO SYNTHESIZER (LAZY UNLOCK ON FIRST USER GESTURE + iOS SAFE)
+      // =========================================================================
+      const AudioEngine = (() => {
+        let ctx = null;
+        let unlocked = false;
+
+        function ensureContext() {
+          if (!ctx) {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return null;
+            try {
+              ctx = new AC();
+            } catch (_) {
+              return null;
+            }
+          }
+          return ctx;
+        }
+
+        function isActive() {
+          return !isPaused && ytAudioEnabled && userSoundEnabled;
+        }
+
+        function syncState() {
+          if (!ctx) return;
+          if (isActive()) {
+            if (ctx.state === 'suspended') {
+              ctx.resume().catch(() => {});
+            }
+          } else {
+            if (ctx.state === 'running') {
+              ctx.suspend().catch(() => {});
+            }
+          }
+        }
+
+        function unlock() {
+          if (isPaused) return;
+          const c = ensureContext();
+          if (!c) return;
+          if (!unlocked || isActive()) {
+            if (c.state === 'suspended') {
+              c.resume()
+                .then(() => {
+                  unlocked = true;
+                  syncState();
+                })
+                .catch(() => {});
+            } else {
+              unlocked = true;
+              syncState();
+            }
+          } else {
+            syncState();
+          }
+        }
+
+        function scheduleTone(c, freqStart, freqEnd, duration, type, volume, delay = 0) {
+          if (!isActive() || !c || c.state !== 'running') return;
+          const now = c.currentTime + delay;
+          const osc = c.createOscillator();
+          const gain = c.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freqStart, now);
+          if (freqEnd !== freqStart) {
+            osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), now + duration);
+          }
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.linearRampToValueAtTime(volume, now + Math.min(0.012, duration * 0.25));
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+          osc.connect(gain);
+          gain.connect(c.destination);
+          osc.start(now);
+          osc.stop(now + duration + 0.02);
+        }
+
+        function tone(freqStart, freqEnd, duration, type, volume, delay = 0) {
+          if (!isActive() || !ctx) return;
+          if (ctx.state === 'running') {
+            scheduleTone(ctx, freqStart, freqEnd, duration, type, volume, delay);
+          } else if (ctx.state === 'suspended') {
+            const c = ctx;
+            c.resume()
+              .then(() => {
+                unlocked = true;
+                if (isActive() && c.state === 'running') {
+                  scheduleTone(c, freqStart, freqEnd, duration, type, volume, delay);
+                } else {
+                  syncState();
+                }
+              })
+              .catch(() => {});
+          }
+        }
+
+        function playClick() {
+          tone(600, 740, 0.045, 'sine', 0.09);
+        }
+
+        function playSelect() {
+          tone(540, 860, 0.065, 'sine', 0.11);
+        }
+
+        function playDeselect() {
+          tone(520, 340, 0.06, 'sine', 0.08);
+        }
+
+        function playInvalid() {
+          tone(190, 125, 0.09, 'triangle', 0.11);
+        }
+
+        function playPour(count) {
+          const steps = Math.max(2, Math.min(4, count + 1));
+          for (let i = 0; i < steps; i++) {
+            const base = 310 + i * 78;
+            tone(base, base * 1.42, 0.065, 'sine', 0.085, i * 0.052);
+          }
+        }
+
+        function playTubeComplete() {
+          const notes = [523.25, 659.25, 783.99, 1046.5];
+          for (let i = 0; i < notes.length; i++) {
+            tone(notes[i], notes[i], 0.19, 'triangle', 0.10, i * 0.055);
+          }
+        }
+
+        function playDeadlock() {
+          tone(330, 290, 0.12, 'triangle', 0.10, 0);
+          tone(260, 210, 0.18, 'triangle', 0.10, 0.11);
+        }
+
+        function playWin() {
+          const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+          for (let i = 0; i < notes.length; i++) {
+            tone(notes[i], notes[i], 0.24, 'sine', 0.12, i * 0.07);
+          }
+        }
+
+        function playEnding() {
+          const notes = [523.25, 659.25, 783.99, 1046.5, 987.77, 1046.5, 1318.5, 1567.98];
+          for (let i = 0; i < notes.length; i++) {
+            tone(notes[i], notes[i], 0.30, i % 2 === 0 ? 'triangle' : 'sine', 0.12, i * 0.085);
+          }
+        }
+
+        return {
+          unlock,
+          syncState,
+          playClick,
+          playSelect,
+          playDeselect,
+          playInvalid,
+          playPour,
+          playTubeComplete,
+          playDeadlock,
+          playWin,
+          playEnding
+        };
+      })();
+
+      // =========================================================================
+      // 4. SEEDED PRNG, 30-LEVEL REVERSE-POUR GENERATOR & SOLVER
+      // =========================================================================
+      function mulberry32(seed) {
+        let a = seed >>> 0;
+        return function () {
+          a |= 0;
+          a = (a + 0x6D2B79F5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function getLevelConfig(levelNum) {
+        let colors = 3;
+        if (levelNum <= 2) colors = 3;
+        else if (levelNum <= 4) colors = 4;
+        else if (levelNum <= 7) colors = 5;
+        else if (levelNum <= 10) colors = 6;
+        else if (levelNum <= 14) colors = 7;
+        else if (levelNum <= 19) colors = 8;
+        else if (levelNum <= 24) colors = 9;
+        else colors = 10;
+
+        const mixSteps = 18 + levelNum * 8;
+        return { level: levelNum, colors, emptyTubes: 2, mixSteps };
+      }
+
+      function topRunLength(tube) {
+        const len = tube.length;
+        if (len === 0) return 0;
+        const c = tube[len - 1];
+        let r = 1;
+        for (let i = len - 2; i >= 0; i--) {
+          if (tube[i] === c) r++;
+          else break;
+        }
+        return r;
+      }
+
+      function isTubeMonoColor(tube) {
+        if (tube.length === 0) return false;
+        const c = tube[0];
+        for (let i = 1; i < tube.length; i++) {
+          if (tube[i] !== c) return false;
+        }
+        return true;
+      }
+
+      function isTubeCompleted(tube) {
+        return tube.length === TUBE_CAPACITY && isTubeMonoColor(tube);
+      }
+
+      function isBoardSolved(tubesArr) {
+        for (let i = 0; i < tubesArr.length; i++) {
+          const t = tubesArr[i];
+          if (t.length !== 0 && !isTubeCompleted(t)) return false;
+        }
+        return true;
+      }
+
+      function canPour(tubesArr, srcIdx, dstIdx) {
+        if (srcIdx === dstIdx) return false;
+        const src = tubesArr[srcIdx];
+        const dst = tubesArr[dstIdx];
+        if (!src || !dst) return false;
+        if (src.length === 0 || isTubeCompleted(src)) return false;
+        if (dst.length >= TUBE_CAPACITY) return false;
+        if (dst.length === 0) return true;
+        return src[src.length - 1] === dst[dst.length - 1];
+      }
+
+      function isBoardDeadlocked(tubesArr) {
+        if (isBoardSolved(tubesArr)) return false;
+        for (let i = 0; i < tubesArr.length; i++) {
+          const src = tubesArr[i];
+          if (src.length === 0 || isTubeCompleted(src)) continue;
+          const srcMono = isTubeMonoColor(src);
+          const topC = src[src.length - 1];
+          for (let j = 0; j < tubesArr.length; j++) {
+            if (i === j) continue;
+            const dst = tubesArr[j];
+            if (dst.length >= TUBE_CAPACITY) continue;
+            if (dst.length === 0) {
+              if (!srcMono) return false;
+            } else if (dst[dst.length - 1] === topC) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }
+
+      function canonicalStateKey(tubesArr) {
+        const parts = new Array(tubesArr.length);
+        for (let i = 0; i < tubesArr.length; i++) {
+          const t = tubesArr[i];
+          let s = '';
+          for (let j = 0; j < t.length; j++) {
+            s += String.fromCharCode(65 + t[j]);
+          }
+          parts[i] = s;
+        }
+        parts.sort();
+        return parts.join('|');
+      }
+
+      function solvePuzzle(initialTubes, maxNodes = 40000) {
+        const len = initialTubes.length;
+        const state = initialTubes.map((t) => t.slice());
+        const visited = new Set();
+        let nodes = 0;
+
+        function dfs(depth) {
+          if (nodes >= maxNodes || depth > 140) return false;
+          if (isBoardSolved(state)) return true;
+
+          const key = canonicalStateKey(state);
+          if (visited.has(key)) return false;
+          visited.add(key);
+          nodes++;
+
+          let firstEmpty = -1;
+          for (let j = 0; j < len; j++) {
+            if (state[j].length === 0) {
+              firstEmpty = j;
+              break;
+            }
+          }
+
+          const moveList = [];
+          for (let i = 0; i < len; i++) {
+            const ti = state[i];
+            if (ti.length === 0) continue;
+            const monoI = isTubeMonoColor(ti);
+            if (monoI && ti.length === TUBE_CAPACITY) continue;
+            const topC = ti[ti.length - 1];
+            const run = topRunLength(ti);
+
+            for (let j = 0; j < len; j++) {
+              if (i === j) continue;
+              const tj = state[j];
+              if (tj.length >= TUBE_CAPACITY) continue;
+
+              if (tj.length === 0) {
+                if (j !== firstEmpty) continue;
+                if (monoI) continue;
+              } else {
+                if (tj[tj.length - 1] !== topC) continue;
+              }
+
+              const amt = Math.min(run, TUBE_CAPACITY - tj.length);
+              let score = 0;
+
+              if (tj.length > 0) {
+                const monoJ = isTubeMonoColor(tj);
+                if (monoJ && tj.length + amt === TUBE_CAPACITY) {
+                  score += 1200;
+                } else if (monoI && amt === ti.length) {
+                  score += 750;
+                } else if (amt === run) {
+                  score += 360;
+                } else {
+                  score += 120;
+                }
+                if (monoJ) score += 90;
+              } else {
+                score += 30;
+                if (ti.length > run) {
+                  const below = ti[ti.length - 1 - run];
+                  for (let k = 0; k < len; k++) {
+                    if (k === i || state[k].length === 0 || state[k].length >= TUBE_CAPACITY) continue;
+                    if (state[k][state[k].length - 1] === below) {
+                      score += 55;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              moveList.push({ i, j, amt, score });
+            }
+          }
+
+          if (moveList.length === 0) return false;
+          moveList.sort((a, b) => b.score - a.score);
+
+          for (let m = 0; m < moveList.length; m++) {
+            const mv = moveList[m];
+            const src = state[mv.i];
+            const dst = state[mv.j];
+            for (let k = 0; k < mv.amt; k++) {
+              dst.push(src.pop());
+            }
+            if (dfs(depth + 1)) return true;
+            for (let k = 0; k < mv.amt; k++) {
+              src.push(dst.pop());
+            }
+          }
+
+          return false;
+        }
+
+        return dfs(0);
+      }
+
+      const levelCache = {};
+
+      function generateReversePouredBoard(colors, mixSteps, rng) {
+        const totalTubes = colors + 2;
+        const board = [];
+        for (let c = 0; c < colors; c++) {
+          board.push([c, c, c, c]);
+        }
+        board.push([], []);
+
+        for (let step = 0; step < mixSteps; step++) {
+          const candidates = [];
+
+          for (let src = 0; src < totalTubes; src++) {
+            const tSrc = board[src];
+            if (tSrc.length === 0) continue;
+            const run = topRunLength(tSrc);
+            const mono = run === tSrc.length;
+            const maxRev = mono ? run : (run - 1);
+            if (maxRev < 1) continue;
+
+            const topColor = tSrc[tSrc.length - 1];
+
+            for (let dst = 0; dst < totalTubes; dst++) {
+              if (src === dst) continue;
+              const tDst = board[dst];
+              if (tDst.length >= TUBE_CAPACITY) continue;
+
+              const free = TUBE_CAPACITY - tDst.length;
+              const limitK = Math.min(maxRev, free);
+
+              if (dst >= colors) {
+                if (tDst.length > 0 && tDst[tDst.length - 1] !== topColor) continue;
+              } else {
+                if (tDst.length > 0 && tDst[tDst.length - 1] === topColor && tSrc.length < TUBE_CAPACITY) continue;
+              }
+
+              const maxChoice = Math.min(limitK, mono && tSrc.length === 4 ? 3 : 2);
+              const k = maxChoice <= 1 ? 1 : (1 + Math.floor(rng() * maxChoice));
+
+              let weight = 10;
+              if (src < colors && mono && tSrc.length >= 3) weight += 45;
+              if (dst < colors && tDst.length > 0) weight += 35;
+              if (dst < colors && tDst.length === 0) weight += 24;
+              if (src >= colors && dst < colors) weight += 28;
+              if (dst >= colors) weight += (tDst.length === 0 ? 10 : 6);
+              if (tSrc.length === TUBE_CAPACITY && mono) weight += 20;
+
+              candidates.push({ src, dst, k, weight });
+            }
+          }
+
+          if (candidates.length === 0) break;
+
+          let totalWeight = 0;
+          for (let i = 0; i < candidates.length; i++) {
+            totalWeight += candidates[i].weight;
+          }
+          let r = rng() * totalWeight;
+          let chosen = candidates[candidates.length - 1];
+          for (let i = 0; i < candidates.length; i++) {
+            r -= candidates[i].weight;
+            if (r <= 0) {
+              chosen = candidates[i];
+              break;
+            }
+          }
+
+          for (let i = 0; i < chosen.k; i++) {
+            board[chosen.dst].push(board[chosen.src].pop());
+          }
+        }
+
+        let safety = 0;
+        while ((board[colors].length > 0 || board[colors + 1].length > 0) && safety < 80) {
+          safety++;
+          let moved = false;
+
+          for (let eIdx = colors; eIdx <= colors + 1; eIdx++) {
+            const buf = board[eIdx];
+            if (buf.length === 0) continue;
+            const c = buf[buf.length - 1];
+
+            const partialTargets = [];
+            for (let dst = 0; dst < colors; dst++) {
+              const td = board[dst];
+              if (td.length < TUBE_CAPACITY && (td.length === 0 || td[td.length - 1] !== c)) {
+                partialTargets.push(dst);
+              }
+            }
+
+            if (partialTargets.length > 0) {
+              const dst = partialTargets[Math.floor(rng() * partialTargets.length)];
+              const take = Math.min(buf.length, TUBE_CAPACITY - board[dst].length);
+              for (let k = 0; k < take; k++) {
+                board[dst].push(buf.pop());
+              }
+              moved = true;
+              break;
+            }
+          }
+
+          if (moved) continue;
+
+          let redirected = false;
+          for (let src = 0; src < colors && !redirected; src++) {
+            const ts = board[src];
+            if (ts.length === 0) continue;
+            const run = topRunLength(ts);
+            const maxRev = (run === ts.length) ? run : (run - 1);
+            if (maxRev < 1) continue;
+            const sc = ts[ts.length - 1];
+
+            for (let dst = 0; dst < colors; dst++) {
+              if (src === dst) continue;
+              const td = board[dst];
+              if (td.length < TUBE_CAPACITY && (td.length === 0 || td[td.length - 1] !== sc)) {
+                td.push(ts.pop());
+                redirected = true;
+                break;
+              }
+            }
+          }
+
+          if (redirected) continue;
+
+          for (let eIdx = colors; eIdx <= colors + 1; eIdx++) {
+            const buf = board[eIdx];
+            if (buf.length === 0) continue;
+            for (let dst = 0; dst < colors; dst++) {
+              if (board[dst].length < TUBE_CAPACITY) {
+                const take = Math.min(buf.length, TUBE_CAPACITY - board[dst].length);
+                for (let k = 0; k < take; k++) {
+                  board[dst].push(buf.pop());
+                }
+                moved = true;
+                break;
+              }
+            }
+            if (moved) break;
+          }
+
+          if (!moved) break;
+        }
+
+        const mainTubes = board.slice(0, colors);
+        for (let i = mainTubes.length - 1; i > 0; i--) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = mainTubes[i];
+          mainTubes[i] = mainTubes[j];
+          mainTubes[j] = tmp;
+        }
+
+        return mainTubes.concat([[], []]);
+      }
+
+      function validateGeneratedBoard(board, colors, minQuality) {
+        if (board.length !== colors + 2) return false;
+        const counts = new Array(colors).fill(0);
+        let fullCount = 0;
+        let emptyCount = 0;
+        let transitions = 0;
+
+        for (let i = 0; i < board.length; i++) {
+          const t = board[i];
+          if (t.length === 0) {
+            emptyCount++;
+          } else if (t.length === TUBE_CAPACITY) {
+            fullCount++;
+            if (isTubeCompleted(t)) return false;
+            for (let j = 0; j < t.length; j++) {
+              const c = t[j];
+              if (c < 0 || c >= colors) return false;
+              counts[c]++;
+              if (j > 0 && t[j] !== t[j - 1]) transitions++;
+            }
+          } else {
+            return false;
+          }
+        }
+
+        if (fullCount !== colors || emptyCount !== 2) return false;
+        for (let c = 0; c < colors; c++) {
+          if (counts[c] !== TUBE_CAPACITY) return false;
+        }
+
+        if (minQuality && transitions < Math.floor(colors * 1.4)) return false;
+        return solvePuzzle(board, 40000);
+      }
+
+      function getLevelBoard(levelNum) {
+        if (levelCache[levelNum]) {
+          return levelCache[levelNum].map((t) => t.slice());
+        }
+
+        const cfg = getLevelConfig(levelNum);
+        const baseSeed = 20250401 + levelNum * 104729;
+
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const rng = mulberry32(baseSeed + attempt * 7919);
+          const candidate = generateReversePouredBoard(cfg.colors, cfg.mixSteps, rng);
+          const enforceQuality = attempt < 120 && levelNum >= 3;
+          if (validateGeneratedBoard(candidate, cfg.colors, enforceQuality)) {
+            levelCache[levelNum] = candidate.map((t) => t.slice());
+            return candidate;
+          }
+        }
+
+        // Guaranteed cyclic fallback where each color appears exactly 4 times
+        const exact = Array.from({ length: cfg.colors }, () => []);
+        for (let c = 0; c < cfg.colors; c++) {
+          exact[c].push(c);
+          exact[(c + 1) % cfg.colors].push(c);
+          exact[(c + 2) % cfg.colors].push(c);
+          exact[(c + 1) % cfg.colors].push(c);
+        }
+        const finalBoard = exact.concat([[], []]);
+        levelCache[levelNum] = finalBoard.map((t) => t.slice());
+        return finalBoard;
+      }
+
+      // =========================================================================
+      // 5. CANVAS & SAFE-AREA LAYOUT
+      // =========================================================================
+      const canvas = document.getElementById('gameCanvas');
+      const ctx = canvas.getContext('2d');
+      const safeProbe = document.getElementById('safeProbe');
+
+      let viewW = window.innerWidth;
+      let viewH = window.innerHeight;
+      let dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      let safeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+
+      function updateCanvasSize() {
+        viewW = Math.max(240, window.innerWidth);
+        viewH = Math.max(240, window.innerHeight);
+        dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        canvas.width = Math.round(viewW * dpr);
+        canvas.height = Math.round(viewH * dpr);
+        canvas.style.width = viewW + 'px';
+        canvas.style.height = viewH + 'px';
+
+        const cs = window.getComputedStyle(safeProbe);
+        safeInsets = {
+          top: parseFloat(cs.paddingTop) || 0,
+          right: parseFloat(cs.paddingRight) || 0,
+          bottom: parseFloat(cs.paddingBottom) || 0,
+          left: parseFloat(cs.paddingLeft) || 0
+        };
+      }
+
+      window.addEventListener('resize', updateCanvasSize);
+      updateCanvasSize();
+
+      // =========================================================================
+      // 6. GAMEPLAY STATE & ANIMATION OBJECTS
+      // =========================================================================
+      let screen = 'loading'; // 'loading' | 'menu' | 'levels' | 'playing' | 'win' | 'ending'
+      let globalTime = 0;
+
+      let currentLevel = 1;
+      let tubes = [];
+      let undoStack = [];
+      let moves = 0;
+      let undoCount = 0;
+      let lastEarnedScore = 0;
+
+      let selectedTube = -1;
+      let focusTubeIndex = 0;
+      let focusMode = 'tubes'; // 'tubes' | 'hud'
+      let hudFocusIndex = 0;
+
+      let menuFocusIndex = 0;
+      let levelSelectFocus = 0; // 0 = Back button, 1..30 = levels
+      let modalFocusIndex = 0;
+
+      let isDeadlocked = false;
+      let deadlockBannerAlpha = 0;
+      let pourLockTimer = 0;
+
+      const pourAnim = {
+        active: false,
+        src: -1,
+        dst: -1,
+        color: 0,
+        amount: 0,
+        elapsed: 0,
+        duration: POUR_LOCK_DURATION,
+        dir: 1,
+        startX: 0,
+        startY: 0,
+        startAngle: 0
+      };
+
+      let tubeVis = [];
+      let tubeLayouts = [];
+      let tubeRows = [];
+      let uiButtons = [];
+      let hudButtonCount = 0;
+      let particles = [];
+      let bgBubbles = [];
+      let endingFireworkTimer = 0;
+      let hoverButtonId = null;
+
+      function initBgBubbles() {
+        bgBubbles = [];
+        for (let i = 0; i < 24; i++) {
+          bgBubbles.push({
+            x: Math.random(),
+            y: Math.random(),
+            r: 4 + Math.random() * 14,
+            speed: 0.015 + Math.random() * 0.03,
+            drift: (Math.random() - 0.5) * 0.012,
+            phase: Math.random() * Math.PI * 2,
+            alpha: 0.04 + Math.random() * 0.08,
+            colorIdx: i % COLOR_PALETTE.length
+          });
+        }
+      }
+      initBgBubbles();
+
+      function spawnSparkleBurst(x, y, colorHex, count = 28) {
+        for (let i = 0; i < count; i++) {
+          const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+          const spd = 65 + Math.random() * 170;
+          particles.push({
+            x,
+            y,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd - 45,
+            gravity: 280,
+            size: 2.5 + Math.random() * 4,
+            life: 0,
+            maxLife: 0.55 + Math.random() * 0.45,
+            color: colorHex || '#ffd426',
+            kind: Math.random() < 0.35 ? 'star' : 'circle'
+          });
+        }
+      }
+
+      function spawnConfettiBurst(x, y, count = 42) {
+        for (let i = 0; i < count; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const spd = 80 + Math.random() * 240;
+          const pColor = COLOR_PALETTE[Math.floor(Math.random() * COLOR_PALETTE.length)].top;
+          particles.push({
+            x,
+            y,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd - 90,
+            gravity: 220,
+            size: 3 + Math.random() * 4.5,
+            life: 0,
+            maxLife: 0.9 + Math.random() * 0.8,
+            color: pColor,
+            kind: i % 3 === 0 ? 'star' : 'rect',
+            rot: Math.random() * Math.PI * 2,
+            vRot: (Math.random() - 0.5) * 10
+          });
+        }
+      }
+
+      function syncTubeVisForBoard() {
+        tubeVis = tubes.map((t) => ({
+          x: 0,
+          y: 0,
+          angle: 0,
+          lift: 0,
+          cork: isTubeCompleted(t) ? 1 : 0,
+          glow: 0,
+          shake: 0,
+          initialized: false
+        }));
+      }
+
+      function startLevel(levelNum) {
+        currentLevel = Math.max(1, Math.min(TOTAL_LEVELS, levelNum));
+        tubes = getLevelBoard(currentLevel);
+        undoStack = [];
+        moves = 0;
+        undoCount = 0;
+        lastEarnedScore = 0;
+        selectedTube = -1;
+        focusTubeIndex = 0;
+        focusMode = 'tubes';
+        hudFocusIndex = 0;
+        isDeadlocked = false;
+        deadlockBannerAlpha = 0;
+        pourLockTimer = 0;
+        pourAnim.active = false;
+        particles = [];
+        syncTubeVisForBoard();
+        computeTubeLayout();
+        for (let i = 0; i < tubeLayouts.length; i++) {
+          tubeVis[i].x = tubeLayouts[i].cx;
+          tubeVis[i].y = tubeLayouts[i].cy;
+          tubeVis[i].initialized = true;
+        }
+        screen = 'playing';
+      }
+
+      function performUndo() {
+        if (screen !== 'playing' || pourLockTimer > 0 || pourAnim.active) return;
+        if (undoStack.length === 0) {
+          AudioEngine.playInvalid();
+          return;
+        }
+        const snap = undoStack.pop();
+        tubes = snap.tubes.map((t) => t.slice());
+        moves = snap.moves;
+        undoCount++;
+        selectedTube = -1;
+        for (let i = 0; i < tubes.length; i++) {
+          if (tubeVis[i]) {
+            tubeVis[i].cork = isTubeCompleted(tubes[i]) ? 1 : 0;
+          }
+        }
+        isDeadlocked = isBoardDeadlocked(tubes);
+        AudioEngine.playDeselect();
+      }
+
+      function performRestart() {
+        if (screen !== 'playing' || pourLockTimer > 0 || pourAnim.active) return;
+        AudioEngine.playClick();
+        startLevel(currentLevel);
+      }
+
+      function toggleSound() {
+        userSoundEnabled = !userSoundEnabled;
+        AudioEngine.unlock();
+        AudioEngine.syncState();
+        if (userSoundEnabled) AudioEngine.playClick();
+        saveGameData();
+      }
+
+      function toggleSymbols() {
+        symbolsEnabled = !symbolsEnabled;
+        AudioEngine.playClick();
+        saveGameData();
+      }
+
+      function beginPour(srcIdx, dstIdx) {
+        if (!canPour(tubes, srcIdx, dstIdx)) return false;
+
+        const srcTube = tubes[srcIdx];
+        const dstTube = tubes[dstIdx];
+        const color = srcTube[srcTube.length - 1];
+        const run = topRunLength(srcTube);
+        const amount = Math.min(run, TUBE_CAPACITY - dstTube.length);
+
+        undoStack.push({
+          tubes: tubes.map((t) => t.slice()),
+          moves
+        });
+
+        computeTubeLayout();
+        const srcLay = tubeLayouts[srcIdx];
+        const dstLay = tubeLayouts[dstIdx];
+        const srcVis = tubeVis[srcIdx];
+
+        pourAnim.active = true;
+        pourAnim.src = srcIdx;
+        pourAnim.dst = dstIdx;
+        pourAnim.color = color;
+        pourAnim.amount = amount;
+        pourAnim.elapsed = 0;
+        pourAnim.duration = POUR_LOCK_DURATION;
+        pourAnim.dir = (srcLay.cx <= dstLay.cx) ? 1 : -1;
+        pourAnim.startX = srcVis.initialized ? srcVis.x : srcLay.cx;
+        pourAnim.startY = srcVis.initialized ? srcVis.y : srcLay.cy;
+        pourAnim.startAngle = srcVis.angle;
+
+        pourLockTimer = POUR_LOCK_DURATION;
+        selectedTube = -1;
+        moves++;
+        isDeadlocked = false;
+
+        AudioEngine.playPour(amount);
+        return true;
+      }
+
+      function finishPour() {
+        if (!pourAnim.active) return;
+        const srcIdx = pourAnim.src;
+        const dstIdx = pourAnim.dst;
+        const amount = pourAnim.amount;
+        const color = pourAnim.color;
+
+        const srcTube = tubes[srcIdx];
+        const dstTube = tubes[dstIdx];
+        for (let k = 0; k < amount; k++) {
+          if (srcTube.length > 0 && dstTube.length < TUBE_CAPACITY) {
+            dstTube.push(srcTube.pop());
+          }
+        }
+
+        pourAnim.active = false;
+
+        if (isTubeCompleted(dstTube)) {
+          const lay = tubeLayouts[dstIdx];
+          if (lay) {
+            spawnSparkleBurst(lay.cx, lay.top - 6, COLOR_PALETTE[color].top, 30);
+          }
+          AudioEngine.playTubeComplete();
+        }
+
+        if (isBoardSolved(tubes)) {
+          onLevelCompleted();
+          return;
+        }
+
+        if (isBoardDeadlocked(tubes)) {
+          isDeadlocked = true;
+          AudioEngine.playDeadlock();
+        }
+      }
+
+      function onLevelCompleted() {
+        const cfg = getLevelConfig(currentLevel);
+        const baseScore = 100 + currentLevel * 25;
+        const parMoves = cfg.colors * 4.5;
+        const efficiencyBonus = Math.max(0, Math.floor((parMoves - moves) * 12));
+        const noUndoBonus = undoCount === 0 ? 50 : 0;
+        const earned = Math.max(50, Math.floor(baseScore + efficiencyBonus + noUndoBonus));
+
+        lastEarnedScore = earned;
+
+        const key = String(currentLevel);
+        const prevLevelBest = Math.floor(levelBestScores[key] || 0);
+        if (earned > prevLevelBest) {
+          levelBestScores[key] = earned;
+        }
+        if (currentLevel < TOTAL_LEVELS && unlockedLevel < currentLevel + 1) {
+          unlockedLevel = currentLevel + 1;
+        }
+
+        const total = computeTotalScore();
+        const prevHigh = highScore;
+        highScore = Math.floor(Math.max(highScore, total));
+        submitScoreAndSave(prevHigh);
+
+        modalFocusIndex = 0;
+
+        if (currentLevel === TOTAL_LEVELS) {
+          screen = 'ending';
+          endingFireworkTimer = 0.05;
+          spawnConfettiBurst(viewW * 0.25, viewH * 0.3, 45);
+          spawnConfettiBurst(viewW * 0.75, viewH * 0.3, 45);
+          AudioEngine.playEnding();
+        } else {
+          screen = 'win';
+          spawnConfettiBurst(viewW * 0.5, viewH * 0.35, 52);
+          AudioEngine.playWin();
+        }
+      }
+
+      function interactWithTube(idx) {
+        if (screen !== 'playing' || pourLockTimer > 0 || pourAnim.active) return;
+        if (idx < 0 || idx >= tubes.length) return;
+
+        focusTubeIndex = idx;
+        focusMode = 'tubes';
+
+        const clickedTube = tubes[idx];
+
+        if (selectedTube === -1) {
+          if (clickedTube.length === 0 || isTubeCompleted(clickedTube)) {
+            if (tubeVis[idx]) tubeVis[idx].shake = 0.22;
+            AudioEngine.playInvalid();
+            return;
+          }
+          selectedTube = idx;
+          AudioEngine.playSelect();
+          return;
+        }
+
+        if (selectedTube === idx) {
+          selectedTube = -1;
+          AudioEngine.playDeselect();
+          return;
+        }
+
+        if (canPour(tubes, selectedTube, idx)) {
+          beginPour(selectedTube, idx);
+        } else {
+          if (tubeVis[idx]) tubeVis[idx].shake = 0.24;
+          selectedTube = -1;
+          AudioEngine.playInvalid();
+        }
+      }
+
+      // =========================================================================
+      // 7. RESPONSIVE TUBE GRID LAYOUT
+      // =========================================================================
+      function computeTubeLayout() {
+        const count = tubes.length;
+        if (count === 0) {
+          tubeLayouts = [];
+          tubeRows = [];
+          return;
+        }
+
+        const padL = safeInsets.left + 12;
+        const padR = safeInsets.right + 12;
+        const padT = safeInsets.top;
+        const padB = safeInsets.bottom + 12;
+
+        const hudH = viewW < 760 ? 74 : 58;
+        const playTop = padT + hudH + (isDeadlocked ? 38 : 10);
+        const playBottom = viewH - padB - 14;
+        const availW = Math.max(200, viewW - padL - padR);
+        const availH = Math.max(140, playBottom - playTop);
+
+        const aspect = viewW / viewH;
+        let useTwoRows = false;
+        if (count >= 10) {
+          useTwoRows = true;
+        } else if (count >= 7) {
+          useTwoRows = aspect < 1.22 || availW < count * 56;
+        }
+
+        if (useTwoRows) {
+          const topCount = Math.ceil(count / 2);
+          const r0 = [];
+          const r1 = [];
+          for (let i = 0; i < topCount; i++) r0.push(i);
+          for (let i = topCount; i < count; i++) r1.push(i);
+          tubeRows = [r0, r1];
+        } else {
+          const r0 = [];
+          for (let i = 0; i < count; i++) r0.push(i);
+          tubeRows = [r0];
+        }
+
+        const maxCols = tubeRows.length === 2 ? Math.max(tubeRows[0].length, tubeRows[1].length) : count;
+        const gapRatio = 0.28;
+        const maxWByWidth = availW / (maxCols + (maxCols - 1) * gapRatio);
+
+        const numRows = tubeRows.length;
+        const rowOverhead = numRows === 2 ? 0.58 : 0.42;
+        const maxHByHeight = availH / (numRows + rowOverhead);
+        const maxWByHeight = maxHByHeight / 3.35;
+
+        const tubeW = Math.max(26, Math.min(68, maxWByWidth, maxWByHeight));
+        const tubeH = tubeW * 3.35;
+        const gapX = Math.max(8, Math.min(28, tubeW * gapRatio));
+
+        const liftAllowance = Math.max(24, tubeH * 0.24);
+        const focusAllowance = 28;
+        const rowGap = numRows === 2 ? Math.max(36, Math.min(68, (availH - numRows * tubeH - liftAllowance - focusAllowance) * 0.65)) : 0;
+
+        const totalBlockH = numRows * tubeH + (numRows - 1) * rowGap;
+        const startY = playTop + liftAllowance * 0.55 + Math.max(0, (availH - totalBlockH - liftAllowance * 0.55 - focusAllowance * 0.5) * 0.5);
+
+        tubeLayouts = new Array(count);
+        for (let r = 0; r < tubeRows.length; r++) {
+          const row = tubeRows[r];
+          const rowW = row.length * tubeW + (row.length - 1) * gapX;
+          const startX = padL + (availW - rowW) * 0.5;
+          const topY = startY + r * (tubeH + rowGap);
+
+          for (let c = 0; c < row.length; c++) {
+            const idx = row[c];
+            const left = startX + c * (tubeW + gapX);
+            tubeLayouts[idx] = {
+              left,
+              top: topY,
+              w: tubeW,
+              h: tubeH,
+              cx: left + tubeW * 0.5,
+              cy: topY + tubeH * 0.5
+            };
+          }
+        }
+      }
+
+      // =========================================================================
+      // 8. UPDATE LOOP (SINGLE RAF + DELTA TIME)
+      // =========================================================================
+      function update(dt) {
+        globalTime += dt;
+
+        for (let i = 0; i < bgBubbles.length; i++) {
+          const b = bgBubbles[i];
+          b.y -= b.speed * dt;
+          b.x += (b.drift + Math.sin(globalTime * 0.7 + b.phase) * 0.006) * dt;
+          if (b.y < -0.08) {
+            b.y = 1.08;
+            b.x = Math.random();
+          }
+          if (b.x < -0.05) b.x = 1.05;
+          if (b.x > 1.05) b.x = -0.05;
+        }
+
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const p = particles[i];
+          p.life += dt;
+          if (p.life >= p.maxLife) {
+            particles.splice(i, 1);
+            continue;
+          }
+          p.vy += p.gravity * dt;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          if (p.rot !== undefined) p.rot += p.vRot * dt;
+        }
+
+        if (screen === 'ending') {
+          endingFireworkTimer -= dt;
+          if (endingFireworkTimer <= 0) {
+            endingFireworkTimer = 0.65 + Math.random() * 0.6;
+            const fx = viewW * (0.15 + Math.random() * 0.7);
+            const fy = viewH * (0.14 + Math.random() * 0.36);
+            spawnConfettiBurst(fx, fy, 28);
+          }
+        }
+
+        if (screen === 'playing') {
+          computeTubeLayout();
+
+          const targetBanner = isDeadlocked ? 1 : 0;
+          deadlockBannerAlpha += (targetBanner - deadlockBannerAlpha) * Math.min(1, dt * 10);
+
+          if (pourLockTimer > 0) {
+            pourLockTimer = Math.max(0, pourLockTimer - dt);
+          }
+
+          if (pourAnim.active) {
+            pourAnim.elapsed += dt;
+            const progress = Math.min(1, pourAnim.elapsed / pourAnim.duration);
+            const srcIdx = pourAnim.src;
+            const dstIdx = pourAnim.dst;
+            const srcLay = tubeLayouts[srcIdx];
+            const dstLay = tubeLayouts[dstIdx];
+            const srcVis = tubeVis[srcIdx];
+
+            const tiltAngle = pourAnim.dir * 1.05;
+            const lx = pourAnim.dir * (srcLay.w * 0.42);
+            const ly = -srcLay.h * 0.48;
+            const targetLipX = dstLay.cx;
+            const targetLipY = Math.max(safeInsets.top + 66, dstLay.top - 16);
+
+            const pourCx = targetLipX - (lx * Math.cos(tiltAngle) - ly * Math.sin(tiltAngle));
+            const pourCy = targetLipY - (lx * Math.sin(tiltAngle) + ly * Math.cos(tiltAngle));
+
+            const moveT = Math.min(1, progress / 0.28);
+            const easeMove = 1 - Math.pow(1 - moveT, 3);
+
+            srcVis.x = pourAnim.startX + (pourCx - pourAnim.startX) * easeMove;
+            srcVis.y = pourAnim.startY + (pourCy - pourAnim.startY) * easeMove;
+            srcVis.angle = pourAnim.startAngle + (tiltAngle - pourAnim.startAngle) * easeMove;
+            srcVis.lift = 0;
+
+            if (progress >= 1) {
+              finishPour();
+            }
+          }
+
+          const smoothRate = Math.min(1, dt * 18);
+          for (let i = 0; i < tubes.length; i++) {
+            const lay = tubeLayouts[i];
+            const vis = tubeVis[i];
+            if (!lay || !vis) continue;
+
+            if (!vis.initialized) {
+              vis.x = lay.cx;
+              vis.y = lay.cy;
+              vis.initialized = true;
+            }
+
+            if (!(pourAnim.active && pourAnim.src === i)) {
+              const targetLift = (selectedTube === i) ? Math.min(26, lay.h * 0.18) : 0;
+              vis.lift += (targetLift - vis.lift) * smoothRate;
+              const shakeOffset = vis.shake > 0 ? Math.sin(vis.shake * 55) * 5 * (vis.shake / 0.24) : 0;
+              vis.x += ((lay.cx + shakeOffset) - vis.x) * smoothRate;
+              vis.y += ((lay.cy - vis.lift) - vis.y) * smoothRate;
+              vis.angle += (0 - vis.angle) * smoothRate;
+            }
+
+            if (vis.shake > 0) {
+              vis.shake = Math.max(0, vis.shake - dt);
+            }
+
+            const targetGlow = (selectedTube === i) ? 1 : 0;
+            vis.glow += (targetGlow - vis.glow) * smoothRate;
+
+            const targetCork = isTubeCompleted(tubes[i]) ? 1 : 0;
+            vis.cork += (targetCork - vis.cork) * Math.min(1, dt * 14);
+          }
+        }
+      }
+
+      // =========================================================================
+      // 9. DRAWING HELPERS & GEOMETRIC SYMBOLS
+      // =========================================================================
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w * 0.5, h * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawColorSymbol(cx, cy, size, type, colorStr) {
+        if (!symbolsEnabled || size < 3) return;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.fillStyle = colorStr;
+        ctx.strokeStyle = colorStr;
+        ctx.lineWidth = Math.max(1.4, size * 0.22);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        switch (type) {
+          case 'circle': {
+            ctx.beginPath();
+            ctx.arc(0, 0, size * 0.72, 0, Math.PI * 2);
+            ctx.fill();
+            break;
+          }
+          case 'triangle': {
+            const r = size * 0.85;
+            ctx.beginPath();
+            ctx.moveTo(0, -r);
+            ctx.lineTo(r * 0.88, r * 0.68);
+            ctx.lineTo(-r * 0.88, r * 0.68);
+            ctx.closePath();
+            ctx.fill();
+            break;
+          }
+          case 'square': {
+            const s = size * 0.66;
+            ctx.fillRect(-s, -s, s * 2, s * 2);
+            break;
+          }
+          case 'diamond': {
+            const d = size * 0.85;
+            ctx.beginPath();
+            ctx.moveTo(0, -d);
+            ctx.lineTo(d * 0.85, 0);
+            ctx.lineTo(0, d);
+            ctx.lineTo(-d * 0.85, 0);
+            ctx.closePath();
+            ctx.fill();
+            break;
+          }
+          case 'star': {
+            const outer = size * 0.9;
+            const inner = size * 0.42;
+            ctx.beginPath();
+            for (let i = 0; i < 10; i++) {
+              const rad = (i % 2 === 0) ? outer : inner;
+              const a = -Math.PI / 2 + (i * Math.PI) / 5;
+              if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+              else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+            }
+            ctx.closePath();
+            ctx.fill();
+            break;
+          }
+          case 'plus': {
+            const a = size * 0.78;
+            ctx.beginPath();
+            ctx.moveTo(-a, 0);
+            ctx.lineTo(a, 0);
+            ctx.moveTo(0, -a);
+            ctx.lineTo(0, a);
+            ctx.stroke();
+            break;
+          }
+          case 'wave': {
+            const w = size * 0.82;
+            ctx.beginPath();
+            ctx.moveTo(-w, 0);
+            ctx.quadraticCurveTo(-w * 0.5, -w * 0.58, 0, 0);
+            ctx.quadraticCurveTo(w * 0.5, w * 0.58, w, 0);
+            ctx.stroke();
+            break;
+          }
+          case 'ring': {
+            ctx.beginPath();
+            ctx.arc(0, 0, size * 0.7, 0, Math.PI * 2);
+            ctx.stroke();
+            break;
+          }
+          case 'hexagon': {
+            const r = size * 0.82;
+            ctx.beginPath();
+            for (let i = 0; i < 6; i++) {
+              const a = (i * Math.PI) / 3 - Math.PI / 6;
+              if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+              else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+            }
+            ctx.closePath();
+            ctx.fill();
+            break;
+          }
+          case 'cross': {
+            const a = size * 0.66;
+            ctx.beginPath();
+            ctx.moveTo(-a, -a);
+            ctx.lineTo(a, a);
+            ctx.moveTo(a, -a);
+            ctx.lineTo(-a, a);
+            ctx.stroke();
+            break;
+          }
+        }
+        ctx.restore();
+      }
+
+      function drawButton(btn) {
+        const isFocus = Boolean(btn.focused);
+        const isHover = hoverButtonId === btn.id;
+        const disabled = Boolean(btn.disabled);
+
+        ctx.save();
+        const radius = btn.radius || 12;
+
+        if ((isFocus || isHover) && !disabled) {
+          ctx.shadowColor = btn.glow || 'rgba(56, 189, 248, 0.55)';
+          ctx.shadowBlur = isFocus ? 18 : 12;
+        }
+
+        roundRectPath(btn.x, btn.y, btn.w, btn.h, radius);
+        if (disabled) {
+          ctx.fillStyle = 'rgba(30, 41, 59, 0.55)';
+        } else {
+          const grad = ctx.createLinearGradient(btn.x, btn.y, btn.x, btn.y + btn.h);
+          grad.addColorStop(0, btn.bgTop || (isHover ? '#2b4375' : '#1f335c'));
+          grad.addColorStop(1, btn.bgBot || (isHover ? '#1c2e54' : '#142240'));
+          ctx.fillStyle = grad;
+        }
+        ctx.fill();
+
+        ctx.shadowBlur = 0;
+        ctx.lineWidth = isFocus ? 2.8 : 1.5;
+        ctx.strokeStyle = isFocus
+          ? '#fde047'
+          : (disabled ? 'rgba(148,163,184,0.2)' : (btn.border || 'rgba(148, 197, 255, 0.35)'));
+        ctx.stroke();
+
+        ctx.fillStyle = disabled ? 'rgba(148,163,184,0.45)' : (btn.textColor || '#f8fafc');
+        ctx.font = btn.font || '700 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(btn.label, btn.x + btn.w * 0.5, btn.y + btn.h * 0.5 + (btn.subLabel ? -7 : 0));
+
+        if (btn.subLabel) {
+          ctx.fillStyle = disabled ? 'rgba(148,163,184,0.4)' : (btn.subColor || 'rgba(226, 232, 240, 0.78)');
+          ctx.font = '600 11px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+          ctx.fillText(btn.subLabel, btn.x + btn.w * 0.5, btn.y + btn.h * 0.5 + 11);
+        }
+
+        ctx.restore();
+      }
+
+      // =========================================================================
+      // 10. BACKGROUND, TUBE & LIQUID RENDERING
+      // =========================================================================
+      function drawBackground() {
+        const bgGrad = ctx.createLinearGradient(0, 0, 0, viewH);
+        bgGrad.addColorStop(0, '#0a1022');
+        bgGrad.addColorStop(0.55, '#131d3b');
+        bgGrad.addColorStop(1, '#0b1428');
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        const rad = ctx.createRadialGradient(
+          viewW * 0.5, viewH * 0.4, 20,
+          viewW * 0.5, viewH * 0.4, Math.max(viewW, viewH) * 0.7
+        );
+        rad.addColorStop(0, 'rgba(56, 189, 248, 0.08)');
+        rad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = rad;
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        for (let i = 0; i < bgBubbles.length; i++) {
+          const b = bgBubbles[i];
+          const px = b.x * viewW;
+          const py = b.y * viewH;
+          ctx.save();
+          ctx.globalAlpha = b.alpha;
+          ctx.beginPath();
+          ctx.arc(px, py, b.r, 0, Math.PI * 2);
+          ctx.fillStyle = COLOR_PALETTE[b.colorIdx].top;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      function tubeInnerPath(w, h) {
+        const halfW = w * 0.5;
+        const halfH = h * 0.5;
+        const r = halfW;
+        const topY = -halfH;
+        const botY = halfH;
+        ctx.beginPath();
+        ctx.moveTo(-halfW, topY);
+        ctx.lineTo(-halfW, botY - r);
+        ctx.arc(0, botY - r, r, Math.PI, 0, true);
+        ctx.lineTo(halfW, topY);
+        ctx.closePath();
+      }
+
+      function drawSingleTube(idx) {
+        const lay = tubeLayouts[idx];
+        const vis = tubeVis[idx];
+        const tube = tubes[idx];
+        if (!lay || !vis) return;
+
+        const w = lay.w;
+        const h = lay.h;
+        const innerW = w - 6;
+        const innerH = h - 5;
+        const halfH = h * 0.5;
+        const layerH = (innerH * 0.82) / TUBE_CAPACITY;
+        const botInnerY = innerH * 0.5;
+
+        ctx.save();
+        ctx.translate(vis.x, vis.y);
+        ctx.rotate(vis.angle);
+
+        if (vis.glow > 0.04) {
+          ctx.save();
+          ctx.shadowColor = `rgba(56, 239, 255, ${(0.75 * vis.glow).toFixed(2)})`;
+          ctx.shadowBlur = 22 * vis.glow;
+          tubeInnerPath(w + 2, h + 2);
+          ctx.strokeStyle = `rgba(125, 249, 255, ${(0.85 * vis.glow).toFixed(2)})`;
+          ctx.lineWidth = 3;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.save();
+        tubeInnerPath(w, h);
+        const glassBg = ctx.createLinearGradient(-w * 0.5, 0, w * 0.5, 0);
+        glassBg.addColorStop(0, 'rgba(255, 255, 255, 0.13)');
+        glassBg.addColorStop(0.5, 'rgba(255, 255, 255, 0.03)');
+        glassBg.addColorStop(1, 'rgba(255, 255, 255, 0.09)');
+        ctx.fillStyle = glassBg;
+        ctx.fill();
+        ctx.restore();
+
+        ctx.save();
+        tubeInnerPath(innerW, innerH);
+        ctx.clip();
+
+        let pourFrac = 0;
+        let isPourSrc = false;
+        let isPourDst = false;
+        if (pourAnim.active) {
+          const tNorm = pourAnim.elapsed / pourAnim.duration;
+          pourFrac = Math.max(0, Math.min(1, (tNorm - 0.24) / 0.76));
+          isPourSrc = (pourAnim.src === idx);
+          isPourDst = (pourAnim.dst === idx);
+        }
+
+        const visualLayers = [];
+        if (isPourSrc) {
+          const keepCount = tube.length - pourAnim.amount;
+          for (let i = 0; i < tube.length; i++) {
+            if (i < keepCount) {
+              visualLayers.push({ color: tube[i], frac: 1 });
+            } else {
+              const f = 1 - pourFrac;
+              if (f > 0.01) visualLayers.push({ color: tube[i], frac: f });
+            }
+          }
+        } else if (isPourDst) {
+          for (let i = 0; i < tube.length; i++) {
+            visualLayers.push({ color: tube[i], frac: 1 });
+          }
+          let rem = pourAnim.amount * pourFrac;
+          while (rem > 0.01) {
+            const f = Math.min(1, rem);
+            visualLayers.push({ color: pourAnim.color, frac: f });
+            rem -= f;
+          }
+        } else {
+          for (let i = 0; i < tube.length; i++) {
+            visualLayers.push({ color: tube[i], frac: 1 });
+          }
+        }
+
+        let curBottom = botInnerY;
+        for (let i = 0; i < visualLayers.length; i++) {
+          const seg = visualLayers[i];
+          const pal = COLOR_PALETTE[seg.color];
+          const segH = layerH * seg.frac + (i === 0 ? 4 : 0);
+          const segTop = curBottom - segH;
+
+          const liqGrad = ctx.createLinearGradient(0, segTop, 0, curBottom);
+          liqGrad.addColorStop(0, pal.top);
+          liqGrad.addColorStop(0.5, pal.mid);
+          liqGrad.addColorStop(1, pal.bot);
+          ctx.fillStyle = liqGrad;
+
+          if (i === visualLayers.length - 1) {
+            const waveAmp = isPourDst ? 2.6 : 1.1;
+            const wavePhase = globalTime * (isPourDst ? 14 : 3.2) + idx;
+            ctx.beginPath();
+            ctx.moveTo(-innerW * 0.55, curBottom + 2);
+            ctx.lineTo(-innerW * 0.55, segTop);
+            ctx.quadraticCurveTo(
+              0,
+              segTop + Math.sin(wavePhase) * waveAmp,
+              innerW * 0.55,
+              segTop
+            );
+            ctx.lineTo(innerW * 0.55, curBottom + 2);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.ellipse(0, segTop + 1, innerW * 0.48, Math.max(2.2, layerH * 0.11), 0, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+            ctx.fill();
+          } else {
+            ctx.fillRect(-innerW * 0.55, segTop, innerW * 1.1, segH + 1);
+          }
+
+          const bubPhase = (globalTime * 0.6 + idx * 1.7 + i * 0.9) % 1;
+          const bx = Math.sin(idx * 3.1 + i * 2.2) * (innerW * 0.22);
+          const by = curBottom - bubPhase * segH * 0.8;
+          if (segH > 10) {
+            ctx.beginPath();
+            ctx.arc(bx, by, Math.max(1.4, w * 0.036), 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+            ctx.fill();
+          }
+
+          if (seg.frac > 0.55) {
+            const symCenterY = segTop + (curBottom - segTop) * 0.5 + (i === 0 ? -1 : 0);
+            const symSize = Math.min(w * 0.16, layerH * 0.26);
+            drawColorSymbol(0, symCenterY, symSize, pal.symbol, pal.symColor);
+          }
+
+          curBottom = segTop;
+        }
+
+        if (isPourDst && pourFrac > 0.05 && pourFrac < 0.98) {
+          for (let b = 0; b < 4; b++) {
+            const bt = (pourFrac * 2.5 + b * 0.27) % 1;
+            const rx = (b - 1.5) * innerW * 0.16;
+            const ry = curBottom + bt * layerH * 0.85;
+            ctx.beginPath();
+            ctx.arc(rx, ry, Math.max(1.8, w * 0.045), 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+            ctx.fill();
+          }
+        }
+
+        ctx.restore();
+
+        // Glass reflection
+        ctx.save();
+        const refX = -w * 0.31;
+        const refW = Math.max(2.5, w * 0.11);
+        const refGrad = ctx.createLinearGradient(refX, -halfH + 10, refX + refW, halfH - w * 0.4);
+        refGrad.addColorStop(0, 'rgba(255, 255, 255, 0.42)');
+        refGrad.addColorStop(0.6, 'rgba(255, 255, 255, 0.16)');
+        refGrad.addColorStop(1, 'rgba(255, 255, 255, 0.02)');
+        roundRectPath(refX, -halfH + 8, refW, h - w * 0.55, refW * 0.5);
+        ctx.fillStyle = refGrad;
+        ctx.fill();
+        ctx.restore();
+
+        // Glass outline
+        tubeInnerPath(w, h);
+        ctx.lineWidth = (selectedTube === idx) ? 2.4 : 1.7;
+        ctx.strokeStyle = (selectedTube === idx)
+          ? 'rgba(165, 243, 252, 0.95)'
+          : 'rgba(203, 224, 255, 0.58)';
+        ctx.stroke();
+
+        // Flared rim
+        const rimW = w + Math.max(6, w * 0.16);
+        const rimH = Math.max(5, w * 0.13);
+        roundRectPath(-rimW * 0.5, -halfH - rimH * 0.45, rimW, rimH, rimH * 0.5);
+        const rimGrad = ctx.createLinearGradient(-rimW * 0.5, 0, rimW * 0.5, 0);
+        rimGrad.addColorStop(0, 'rgba(226, 240, 255, 0.72)');
+        rimGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.38)');
+        rimGrad.addColorStop(1, 'rgba(200, 225, 255, 0.68)');
+        ctx.fillStyle = rimGrad;
+        ctx.fill();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+        ctx.stroke();
+
+        // Cork stopper when tube has 4 matching layers
+        if (vis.cork > 0.02) {
+          const corkDrop = (1 - vis.cork) * 16;
+          const corkW = w * 0.72;
+          const corkH = Math.max(10, w * 0.28);
+          const corkTop = -halfH - corkH * 0.72 - corkDrop;
+
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, vis.cork);
+          roundRectPath(-corkW * 0.5, corkTop, corkW, corkH, 4);
+          const corkGrad = ctx.createLinearGradient(0, corkTop, 0, corkTop + corkH);
+          corkGrad.addColorStop(0, '#fde047');
+          corkGrad.addColorStop(0.55, '#eab308');
+          corkGrad.addColorStop(1, '#a16207');
+          ctx.fillStyle = corkGrad;
+          ctx.fill();
+          ctx.lineWidth = 1.3;
+          ctx.strokeStyle = '#fef08a';
+          ctx.stroke();
+
+          drawColorSymbol(0, corkTop + corkH * 0.5, Math.min(5.5, corkH * 0.36), 'star', 'rgba(255,255,255,0.92)');
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+
+      function drawPourStream() {
+        if (!pourAnim.active) return;
+        const tNorm = pourAnim.elapsed / pourAnim.duration;
+        if (tNorm < 0.20) return;
+
+        const srcIdx = pourAnim.src;
+        const dstIdx = pourAnim.dst;
+        const srcLay = tubeLayouts[srcIdx];
+        const dstLay = tubeLayouts[dstIdx];
+        const srcVis = tubeVis[srcIdx];
+        if (!srcLay || !dstLay || !srcVis) return;
+
+        const lx = pourAnim.dir * (srcLay.w * 0.42);
+        const ly = -srcLay.h * 0.48;
+        const lipX = srcVis.x + lx * Math.cos(srcVis.angle) - ly * Math.sin(srcVis.angle);
+        const lipY = srcVis.y + lx * Math.sin(srcVis.angle) + ly * Math.cos(srcVis.angle);
+
+        const pourFrac = Math.max(0, Math.min(1, (tNorm - 0.24) / 0.76));
+        const innerH = dstLay.h - 5;
+        const layerH = (innerH * 0.82) / TUBE_CAPACITY;
+        const curLayers = tubes[dstIdx].length + pourAnim.amount * pourFrac;
+        const dstSurfaceY = dstLay.cy + innerH * 0.5 - Math.max(0.2, curLayers) * layerH;
+
+        const pal = COLOR_PALETTE[pourAnim.color];
+        const streamAlpha = tNorm > 0.92 ? (1 - tNorm) / 0.08 : 1;
+        const streamW = Math.max(4, srcLay.w * 0.16) * (0.85 + Math.sin(globalTime * 30) * 0.1);
+
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, streamAlpha));
+        ctx.strokeStyle = pal.top;
+        ctx.lineWidth = streamW;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = pal.glow;
+        ctx.shadowBlur = 10;
+
+        ctx.beginPath();
+        ctx.moveTo(lipX, lipY);
+        ctx.quadraticCurveTo(
+          (lipX + dstLay.cx) * 0.5 + pourAnim.dir * 6,
+          (lipY + dstSurfaceY) * 0.45,
+          dstLay.cx,
+          dstSurfaceY
+        );
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = Math.max(1.5, streamW * 0.35);
+        ctx.shadowBlur = 0;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawTubeLabelsAndCursor() {
+        for (let i = 0; i < tubeLayouts.length; i++) {
+          const lay = tubeLayouts[i];
+          if (!lay) continue;
+          const isFocused = (focusMode === 'tubes' && focusTubeIndex === i);
+
+          if (i < 10) {
+            const keyLabel = (i === 9) ? '0' : String(i + 1);
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = '700 10px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+            ctx.fillStyle = isFocused ? '#fde047' : 'rgba(148, 163, 184, 0.52)';
+            ctx.fillText(keyLabel, lay.cx, lay.top + lay.h + (isFocused ? 23 : 12));
+            ctx.restore();
+          }
+
+          if (isFocused) {
+            const pulse = 0.65 + 0.35 * Math.sin(globalTime * 6);
+            const baseY = lay.top + lay.h + 8;
+            const bw = lay.w * 0.42;
+
+            ctx.save();
+            ctx.strokeStyle = `rgba(253, 224, 71, ${(0.88 * pulse).toFixed(2)})`;
+            ctx.lineWidth = 2.3;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(lay.cx - bw, baseY - 3);
+            ctx.lineTo(lay.cx - bw, baseY + 1);
+            ctx.lineTo(lay.cx + bw, baseY + 1);
+            ctx.lineTo(lay.cx + bw, baseY - 3);
+            ctx.stroke();
+
+            const arrowY = baseY + 4 + Math.sin(globalTime * 7) * 1.8;
+            ctx.fillStyle = '#fde047';
+            ctx.beginPath();
+            ctx.moveTo(lay.cx, arrowY);
+            ctx.lineTo(lay.cx - 5.5, arrowY + 7.5);
+            ctx.lineTo(lay.cx + 5.5, arrowY + 7.5);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+      }
+
+      function drawParticles() {
+        for (let i = 0; i < particles.length; i++) {
+          const p = particles[i];
+          const alpha = Math.max(0, 1 - p.life / p.maxLife);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.translate(p.x, p.y);
+          if (p.rot !== undefined) ctx.rotate(p.rot);
+          ctx.fillStyle = p.color;
+          if (p.kind === 'rect') {
+            ctx.fillRect(-p.size * 0.7, -p.size * 0.45, p.size * 1.4, p.size * 0.9);
+          } else if (p.kind === 'star') {
+            ctx.beginPath();
+            for (let s = 0; s < 8; s++) {
+              const r = (s % 2 === 0) ? p.size * 1.2 : p.size * 0.45;
+              const a = (s * Math.PI) / 4;
+              if (s === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+              else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+            }
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.arc(0, 0, p.size * 0.75, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+
+      // =========================================================================
+      // 11. SCREEN RENDERERS
+      // =========================================================================
+      function drawLoadingScreen() {
+        drawBackground();
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        const cy = viewH * 0.46;
+        const tilt = Math.sin(globalTime * 3.5) * 0.14;
+        ctx.save();
+        ctx.translate(viewW * 0.5, cy - 36);
+        ctx.rotate(tilt);
+        roundRectPath(-18, -42, 36, 84, 18);
+        ctx.fillStyle = 'rgba(255,255,255,0.12)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(186, 230, 253, 0.75)';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+
+        roundRectPath(-14, -4, 28, 42, 14);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '800 22px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+        ctx.fillText('ĐỔ MÀU VÀO ỐNG NGHIỆM', viewW * 0.5, cy + 44);
+
+        ctx.fillStyle = 'rgba(186, 230, 253, 0.85)';
+        ctx.font = '600 14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+        ctx.fillText('Đang chuẩn bị phòng thí nghiệm...', viewW * 0.5, cy + 78);
+        ctx.restore();
+      }
+
+      function drawMenuScreen() {
+        drawBackground();
+        uiButtons = [];
+
+        const padT = safeInsets.top;
+        const padB = safeInsets.bottom;
+        const availH = Math.max(220, viewH - padT - padB);
+        const cx = viewW * 0.5;
+        const ultraCompact = availH < 430;
+        const compact = availH < 580;
+
+        // Decorative floating tubes
+        const emblemScale = ultraCompact ? 0.68 : (compact ? 0.85 : 1);
+        const emblemY = padT + (ultraCompact ? 34 : (compact ? 58 : Math.min(110, availH * 0.16)));
+        const decoColors = [
+          [0, 1, 3],
+          [2, 4, 6, 5],
+          [7, 1, 2]
+        ];
+        for (let i = 0; i < 3; i++) {
+          const dx = (i - 1) * 44 * emblemScale;
+          const dy = Math.sin(globalTime * 2.2 + i * 1.1) * 5 * emblemScale;
+          const rot = (i - 1) * 0.16;
+          ctx.save();
+          ctx.translate(cx + dx, emblemY + dy);
+          ctx.scale(emblemScale, emblemScale);
+          ctx.rotate(rot);
+          roundRectPath(-12, -32, 24, 64, 12);
+          ctx.fillStyle = 'rgba(255,255,255,0.1)';
+          ctx.fill();
+          ctx.save();
+          roundRectPath(-10, -30, 20, 60, 10);
+          ctx.clip();
+          const cols = decoColors[i];
+          for (let k = 0; k < cols.length; k++) {
+            ctx.fillStyle = COLOR_PALETTE[cols[k]].mid;
+            ctx.fillRect(-12, 30 - (k + 1) * 13, 24, 14);
+          }
+          ctx.restore();
+          ctx.strokeStyle = 'rgba(203, 224, 255, 0.68)';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Title & stats
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const titleY = emblemY + (ultraCompact ? 38 : (compact ? 54 : 74));
+        const titleSize = Math.min(34, Math.max(18, Math.min(viewW * 0.056, availH * 0.055)));
+        ctx.font = `900 ${titleSize}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.shadowColor = 'rgba(56, 189, 248, 0.45)';
+        ctx.shadowBlur = 16;
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText('ĐỔ MÀU VÀO ỐNG NGHIỆM', cx, titleY);
+        ctx.shadowBlur = 0;
+
+        let completedCount = 0;
+        for (let i = 1; i <= TOTAL_LEVELS; i++) {
+          if ((levelBestScores[String(i)] || 0) > 0) completedCount++;
+        }
+
+        const statsY = titleY + (ultraCompact ? 26 : (compact ? 30 : 38));
+        const pillW = Math.min(viewW - 28, 340);
+        const pillH = ultraCompact ? 26 : 32;
+        roundRectPath(cx - pillW * 0.5, statsY - pillH * 0.5, pillW, pillH, pillH * 0.5);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.28)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        ctx.fillStyle = '#fde047';
+        ctx.font = `700 ${ultraCompact ? 11.5 : 13}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Kỷ lục: ${highScore}   •   Hoàn thành: ${completedCount}/${TOTAL_LEVELS} màn`, cx, statsY);
+        ctx.restore();
+
+        // Action buttons
+        const btnW = Math.min(viewW - 40, 310);
+        const btnH = ultraCompact ? 36 : (compact ? 44 : 52);
+        const gap = ultraCompact ? 8 : (compact ? 10 : 14);
+        const btnStartY = statsY + (ultraCompact ? 24 : (compact ? 32 : 44));
+
+        const playLabel = unlockedLevel > 1 ? `TIẾP TỤC MÀN ${unlockedLevel}` : 'CHƠI NGAY (MÀN 1)';
+        const soundLabel = `ÂM THANH: ${userSoundEnabled ? 'BẬT' : 'TẮT'}` + (!ytAudioEnabled ? ' (Hệ thống tắt)' : '');
+        const symLabel = `KÝ HIỆU MÀU: ${symbolsEnabled ? 'BẬT' : 'TẮT'}`;
+
+        const items = [
+          {
+            id: 'menu_play',
+            label: playLabel,
+            bgTop: '#22c55e',
+            bgBot: '#15803d',
+            border: '#86efac',
+            glow: 'rgba(34, 197, 94, 0.6)',
+            font: `800 ${ultraCompact ? 14 : 16}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            onClick: () => {
+              AudioEngine.playClick();
+              startLevel(unlockedLevel);
+            }
+          },
+          {
+            id: 'menu_levels',
+            label: 'CHỌN MÀN (1–30)',
+            bgTop: '#0ea5e9',
+            bgBot: '#0369a1',
+            border: '#7dd3fc',
+            glow: 'rgba(14, 165, 233, 0.55)',
+            font: `800 ${ultraCompact ? 13 : 15}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            onClick: () => {
+              AudioEngine.playClick();
+              levelSelectFocus = unlockedLevel;
+              screen = 'levels';
+            }
+          },
+          {
+            id: 'menu_sound',
+            label: soundLabel,
+            font: `700 ${ultraCompact ? 12.5 : 14}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            onClick: () => {
+              toggleSound();
+            }
+          },
+          {
+            id: 'menu_symbols',
+            label: symLabel,
+            font: `700 ${ultraCompact ? 12.5 : 14}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            onClick: () => {
+              toggleSymbols();
+            }
+          }
+        ];
+
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const btn = {
+            ...item,
+            x: cx - btnW * 0.5,
+            y: btnStartY + i * (btnH + gap),
+            w: btnW,
+            h: btnH,
+            radius: 14,
+            focused: menuFocusIndex === i
+          };
+          uiButtons.push(btn);
+          drawButton(btn);
+        }
+
+        // Control hint footer
+        if (!ultraCompact) {
+          ctx.save();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+          ctx.font = '600 11.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+          const hintY = Math.min(viewH - padB - 14, btnStartY + items.length * (btnH + gap) + 16);
+          ctx.fillText('Chạm / Chuột hoặc Phím mũi tên + Enter để điều khiển', cx, hintY);
+          ctx.restore();
+        }
+      }
+
+      function drawLevelsScreen() {
+        drawBackground();
+        uiButtons = [];
+
+        const padL = safeInsets.left + 14;
+        const padR = safeInsets.right + 14;
+        const padT = safeInsets.top + 12;
+        const padB = safeInsets.bottom + 14;
+        const availW = Math.max(210, viewW - padL - padR);
+
+        // Header bar
+        const backBtn = {
+          id: 'levels_back',
+          label: '← Menu',
+          x: padL,
+          y: padT,
+          w: 88,
+          h: 36,
+          radius: 10,
+          focused: levelSelectFocus === 0,
+          onClick: () => {
+            AudioEngine.playClick();
+            screen = 'menu';
+          }
+        };
+        uiButtons.push(backBtn);
+        drawButton(backBtn);
+
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `800 ${viewW < 420 ? 16 : 20}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText('CHỌN MÀN CHƠI (1–30)', viewW * 0.5 + (viewW < 420 ? 22 : 0), padT + 18);
+
+        if (viewW >= 540) {
+          ctx.textAlign = 'right';
+          ctx.fillStyle = '#fde047';
+          ctx.font = '700 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+          ctx.fillText(`Tổng điểm: ${computeTotalScore()}`, viewW - padR, padT + 18);
+        }
+        ctx.restore();
+
+        // 30-level grid (6x5 landscape/tablet, 5x6 portrait)
+        const cols = viewW >= 540 ? 6 : 5;
+        const rows = Math.ceil(TOTAL_LEVELS / cols);
+
+        const gridTop = padT + 50;
+        const gridBot = viewH - padB;
+        const gridAvailH = Math.max(160, gridBot - gridTop);
+        const gap = Math.max(6, Math.min(14, availW * 0.022));
+
+        const maxGridW = Math.min(availW, 680);
+        const gridLeft = padL + (availW - maxGridW) * 0.5;
+        const cellW = (maxGridW - (cols - 1) * gap) / cols;
+        const cellH = Math.min(cellW * 0.95, (gridAvailH - (rows - 1) * gap) / rows);
+        const actualGridH = rows * cellH + (rows - 1) * gap;
+        const startY = gridTop + Math.max(0, (gridAvailH - actualGridH) * 0.5);
+
+        for (let lv = 1; lv <= TOTAL_LEVELS; lv++) {
+          const idx0 = lv - 1;
+          const r = Math.floor(idx0 / cols);
+          const c = idx0 % cols;
+          const x = gridLeft + c * (cellW + gap);
+          const y = startY + r * (cellH + gap);
+
+          const isUnlocked = lv <= unlockedLevel;
+          const best = Math.floor(levelBestScores[String(lv)] || 0);
+          const isCurrent = lv === unlockedLevel && best === 0;
+
+          let bgTop = '#1e293b';
+          let bgBot = '#0f172a';
+          let border = 'rgba(148, 163, 184, 0.25)';
+          let glow = 'rgba(56, 189, 248, 0.5)';
+
+          if (best > 0) {
+            bgTop = '#166534';
+            bgBot = '#14532d';
+            border = '#4ade80';
+            glow = 'rgba(74, 222, 128, 0.55)';
+          } else if (isCurrent) {
+            bgTop = '#0284c7';
+            bgBot = '#0369a1';
+            border = '#38bdf8';
+            glow = 'rgba(56, 189, 248, 0.65)';
+          } else if (isUnlocked) {
+            bgTop = '#1e3a5f';
+            bgBot = '#172554';
+            border = '#60a5fa';
+          }
+
+          const btn = {
+            id: `level_${lv}`,
+            label: `${lv}`,
+            subLabel: !isUnlocked ? 'Khóa' : (best > 0 ? `★ ${best}` : (isCurrent ? 'Mới' : 'Sẵn sàng')),
+            x,
+            y,
+            w: cellW,
+            h: cellH,
+            radius: 11,
+            bgTop,
+            bgBot,
+            border,
+            glow,
+            disabled: !isUnlocked,
+            focused: levelSelectFocus === lv,
+            font: `800 ${cellH < 48 ? 14 : 17}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            onClick: () => {
+              if (!isUnlocked) {
+                AudioEngine.playInvalid();
+                return;
+              }
+              AudioEngine.playClick();
+              startLevel(lv);
+            }
+          };
+          uiButtons.push(btn);
+          drawButton(btn);
+        }
+      }
+
+      function drawPlayingHUD() {
+        const padL = safeInsets.left + 10;
+        const padR = safeInsets.right + 10;
+        const padT = safeInsets.top + 8;
+        const compact = viewW < 760;
+
+        // Top bar backdrop
+        ctx.save();
+        roundRectPath(padL, padT, viewW - padL - padR, compact ? 62 : 46, 14);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(148, 197, 255, 0.2)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.restore();
+
+        const hudBtns = [];
+        const bH = compact ? 28 : 32;
+        const bY = compact ? padT + 30 : padT + 7;
+
+        // Level & Move title text
+        ctx.save();
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `800 ${compact ? 13 : 15}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        const titleX = compact ? padL + 12 : padL + 78;
+        const titleY = compact ? padT + 15 : padT + 23;
+        ctx.fillText(`Màn ${currentLevel}/${TOTAL_LEVELS}`, titleX, titleY);
+
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = `700 ${compact ? 12 : 13}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Lượt: ${moves}`, titleX + (compact ? 78 : 88), titleY);
+
+        if (!compact || viewW >= 360) {
+          ctx.fillStyle = '#fde047';
+          const scoreLabel = viewW < 420 ? `Kỷ lục: ${highScore}` : `Tổng điểm: ${computeTotalScore()}`;
+          if (compact) {
+            ctx.textAlign = 'right';
+            ctx.fillText(scoreLabel, viewW - padR - 12, titleY);
+          } else {
+            ctx.fillText(scoreLabel, titleX + 162, titleY);
+          }
+        }
+        ctx.restore();
+
+        // Action buttons
+        const actions = [
+          {
+            id: 'hud_menu',
+            label: 'Menu',
+            w: compact ? 54 : 62,
+            onClick: () => {
+              AudioEngine.playClick();
+              screen = 'menu';
+            }
+          },
+          {
+            id: 'hud_undo',
+            label: `Hoàn tác (${undoStack.length})`,
+            w: compact ? 92 : 106,
+            disabled: undoStack.length === 0,
+            onClick: performUndo
+          },
+          {
+            id: 'hud_restart',
+            label: compact ? 'Lại (R)' : 'Chơi lại (R)',
+            w: compact ? 64 : 88,
+            onClick: performRestart
+          },
+          {
+            id: 'hud_sym',
+            label: symbolsEnabled ? 'Ký hiệu' : 'Không KH',
+            w: compact ? 62 : 78,
+            onClick: toggleSymbols
+          },
+          {
+            id: 'hud_sound',
+            label: (userSoundEnabled && ytAudioEnabled) ? 'Âm: Bật' : 'Âm: Tắt',
+            w: compact ? 62 : 76,
+            onClick: toggleSound
+          }
+        ];
+
+        if (compact) {
+          const totalBtnW = viewW - padL - padR - 16;
+          const gap = 5;
+          const sumWeight = actions.reduce((acc, a) => acc + a.w, 0);
+          let curX = padL + 8;
+          for (let i = 0; i < actions.length; i++) {
+            const a = actions[i];
+            const w = ((a.w / sumWeight) * (totalBtnW - gap * (actions.length - 1)));
+            hudBtns.push({
+              ...a,
+              x: curX,
+              y: bY,
+              w,
+              h: bH,
+              radius: 8,
+              font: `700 ${viewW >= 520 ? 11.5 : 10.5}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+              focused: focusMode === 'hud' && hudFocusIndex === i
+            });
+            curX += w + gap;
+          }
+        } else {
+          // Menu button on left, other 4 on right
+          const menuA = actions[0];
+          hudBtns.push({
+            ...menuA,
+            x: padL + 8,
+            y: padT + 7,
+            w: 62,
+            h: bH,
+            radius: 9,
+            font: '700 12.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+            focused: focusMode === 'hud' && hudFocusIndex === 0
+          });
+
+          let rightX = viewW - padR - 8;
+          const rightBtns = [];
+          for (let i = actions.length - 1; i >= 1; i--) {
+            const a = actions[i];
+            rightX -= a.w;
+            rightBtns.unshift({
+              ...a,
+              x: rightX,
+              y: padT + 7,
+              w: a.w,
+              h: bH,
+              radius: 9,
+              font: '700 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+              focused: focusMode === 'hud' && hudFocusIndex === i
+            });
+            rightX -= 6;
+          }
+          for (let i = 0; i < rightBtns.length; i++) {
+            hudBtns.push(rightBtns[i]);
+          }
+        }
+
+        hudButtonCount = hudBtns.length;
+        for (let i = 0; i < hudBtns.length; i++) {
+          uiButtons.push(hudBtns[i]);
+          drawButton(hudBtns[i]);
+        }
+
+        // Deadlock warning banner
+        if (deadlockBannerAlpha > 0.02) {
+          ctx.save();
+          ctx.globalAlpha = deadlockBannerAlpha;
+          const banW = Math.min(viewW - padL - padR - 8, 430);
+          const banH = 30;
+          const banX = viewW * 0.5 - banW * 0.5;
+          const banY = padT + (compact ? 68 : 52);
+
+          roundRectPath(banX, banY, banW, banH, 10);
+          ctx.fillStyle = 'rgba(180, 35, 24, 0.92)';
+          ctx.fill();
+          ctx.strokeStyle = '#fda29b';
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+
+          ctx.fillStyle = '#fff5f5';
+          ctx.font = `700 ${viewW < 400 ? 11 : 12.5}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('Hết nước đi! Bấm Hoàn tác (Z) hoặc Chơi lại (R)', viewW * 0.5, banY + banH * 0.5);
+          ctx.restore();
+        }
+      }
+
+      function drawPlayingScreen() {
+        drawBackground();
+        uiButtons = [];
+
+        drawPlayingHUD();
+
+        for (let i = 0; i < tubes.length; i++) {
+          if (pourAnim.active && pourAnim.src === i) continue;
+          drawSingleTube(i);
+        }
+
+        if (pourAnim.active) {
+          drawPourStream();
+          drawSingleTube(pourAnim.src);
+        }
+
+        drawTubeLabelsAndCursor();
+        drawParticles();
+      }
+
+      function drawWinModal() {
+        drawPlayingScreen();
+        uiButtons = [];
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(6, 10, 22, 0.72)';
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        const cardW = Math.min(viewW - 28, 360);
+        const cardH = Math.min(viewH - 24, 326);
+        const cx = viewW * 0.5;
+        const cy = viewH * 0.5;
+        const cardX = cx - cardW * 0.5;
+        const cardY = cy - cardH * 0.5;
+        const tight = cardH < 295;
+
+        roundRectPath(cardX, cardY, cardW, cardH, 20);
+        const cardGrad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+        cardGrad.addColorStop(0, '#1e293b');
+        cardGrad.addColorStop(1, '#0f172a');
+        ctx.fillStyle = cardGrad;
+        ctx.shadowColor = 'rgba(56, 189, 248, 0.35)';
+        ctx.shadowBlur = 24;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        ctx.fillStyle = '#4ade80';
+        ctx.font = `900 ${cardW < 310 || tight ? 19 : 23}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Hoàn thành màn ${currentLevel}!`, cx, cardY + (tight ? cardH * 0.12 : 38));
+
+        ctx.fillStyle = '#fde047';
+        ctx.font = `800 ${tight ? 15.5 : 18}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Điểm nhận được: +${lastEarnedScore}`, cx, cardY + (tight ? cardH * 0.24 : 76));
+
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = `600 ${tight ? 12.5 : 13.5}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Số lượt: ${moves}   •   Kỷ lục: ${highScore}`, cx, cardY + (tight ? cardH * 0.34 : 106));
+
+        const btnW = cardW - 44;
+        const gap = tight ? 7 : 10;
+        const btnStartY = cardY + (tight ? cardH * 0.42 : 134);
+        const btnH = tight ? Math.max(30, Math.floor((cardY + cardH - 14 - btnStartY - gap * 2) / 3)) : 44;
+
+        const items = [
+          {
+            id: 'win_next',
+            label: 'Màn tiếp theo',
+            bgTop: '#22c55e',
+            bgBot: '#15803d',
+            border: '#86efac',
+            glow: 'rgba(34, 197, 94, 0.6)',
+            onClick: () => {
+              AudioEngine.playClick();
+              startLevel(currentLevel + 1);
+            }
+          },
+          {
+            id: 'win_replay',
+            label: 'Chơi lại màn này',
+            onClick: () => {
+              AudioEngine.playClick();
+              startLevel(currentLevel);
+            }
+          },
+          {
+            id: 'win_menu',
+            label: 'Về Menu',
+            onClick: () => {
+              AudioEngine.playClick();
+              screen = 'menu';
+            }
+          }
+        ];
+
+        for (let i = 0; i < items.length; i++) {
+          const btn = {
+            ...items[i],
+            x: cx - btnW * 0.5,
+            y: btnStartY + i * (btnH + gap),
+            w: btnW,
+            h: btnH,
+            radius: 12,
+            font: `700 ${tight ? 13.5 : 15}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            focused: modalFocusIndex === i
+          };
+          uiButtons.push(btn);
+          drawButton(btn);
+        }
+
+        ctx.restore();
+      }
+
+      function drawEndingScreen() {
+        drawBackground();
+        drawParticles();
+        uiButtons = [];
+
+        const cx = viewW * 0.5;
+        const cy = viewH * 0.5;
+        const cardW = Math.min(viewW - 24, 430);
+        const cardH = Math.min(viewH - 24, 396);
+        const cardX = cx - cardW * 0.5;
+        const cardY = cy - cardH * 0.5;
+        const tight = cardH < 340;
+
+        ctx.save();
+        roundRectPath(cardX, cardY, cardW, cardH, 24);
+        const grad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+        grad.addColorStop(0, 'rgba(30, 41, 59, 0.94)');
+        grad.addColorStop(1, 'rgba(15, 23, 42, 0.97)');
+        ctx.fillStyle = grad;
+        ctx.shadowColor = 'rgba(250, 204, 21, 0.45)';
+        ctx.shadowBlur = 32;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.6;
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        // Exact prominent centered "KẾT THÚC" title
+        const titleSize = Math.min(50, Math.max(28, Math.min(cardW * 0.13, cardH * 0.13)));
+        ctx.font = `900 ${titleSize}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.shadowColor = 'rgba(253, 224, 71, 0.65)';
+        ctx.shadowBlur = 22;
+        ctx.fillStyle = '#fde047';
+        ctx.fillText('KẾT THÚC', cx, cardY + cardH * 0.15);
+        ctx.shadowBlur = 0;
+
+        // Congratulatory message for completing all 30 levels (wraps on narrow phones)
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `700 ${tight ? 12.5 : 14.5}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        if (cardW < 380) {
+          ctx.fillText('Chúc mừng bạn đã hoàn thành', cx, cardY + cardH * 0.27);
+          ctx.fillText('xuất sắc 30 màn chơi!', cx, cardY + cardH * 0.33);
+        } else {
+          ctx.fillText('Chúc mừng bạn đã hoàn thành xuất sắc 30 màn chơi!', cx, cardY + cardH * 0.30);
+        }
+
+        // Total Score & High Score box
+        const boxW = cardW - 44;
+        const boxH = Math.min(72, Math.max(54, cardH * 0.185));
+        const boxX = cx - boxW * 0.5;
+        const boxY = cardY + cardH * 0.40;
+        roundRectPath(boxX, boxY, boxW, boxH, 14);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.38)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        const totalScore = computeTotalScore();
+        const scoreFontSize = tight ? 14.5 : 17;
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = `800 ${scoreFontSize}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Tổng điểm: ${totalScore}`, cx, boxY + boxH * 0.33);
+
+        ctx.fillStyle = '#fde047';
+        ctx.font = `800 ${scoreFontSize}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillText(`Kỷ lục cao nhất: ${highScore}`, cx, boxY + boxH * 0.70);
+
+        // Two buttons: "Chơi lại từ đầu" and "Về Menu"
+        const btnW = cardW - 48;
+        const gap = Math.min(12, Math.max(7, cardH * 0.025));
+        const btnStartY = cardY + cardH * 0.65;
+        const btnH = Math.min(46, Math.max(32, Math.floor((cardY + cardH - 16 - btnStartY - gap) / 2)));
+
+        const items = [
+          {
+            id: 'end_replay_all',
+            label: 'Chơi lại từ đầu',
+            bgTop: '#f59e0b',
+            bgBot: '#b45309',
+            border: '#fde68a',
+            glow: 'rgba(245, 158, 11, 0.65)',
+            onClick: () => {
+              // ONLY reset to Level 1 to replay; NEVER delete highScore
+              AudioEngine.playClick();
+              startLevel(1);
+            }
+          },
+          {
+            id: 'end_menu',
+            label: 'Về Menu',
+            onClick: () => {
+              AudioEngine.playClick();
+              screen = 'menu';
+            }
+          }
+        ];
+
+        for (let i = 0; i < items.length; i++) {
+          const btn = {
+            ...items[i],
+            x: cx - btnW * 0.5,
+            y: btnStartY + i * (btnH + gap),
+            w: btnW,
+            h: btnH,
+            radius: 13,
+            font: `700 ${tight ? 14 : 15}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`,
+            focused: modalFocusIndex === i
+          };
+          uiButtons.push(btn);
+          drawButton(btn);
+        }
+
+        ctx.restore();
+      }
+
+      function render() {
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (screen === 'loading') drawLoadingScreen();
+        else if (screen === 'menu') drawMenuScreen();
+        else if (screen === 'levels') drawLevelsScreen();
+        else if (screen === 'playing') drawPlayingScreen();
+        else if (screen === 'win') drawWinModal();
+        else if (screen === 'ending') drawEndingScreen();
+        ctx.restore();
+      }
+
+      // =========================================================================
+      // 12. UNIFIED INPUT HANDLING (MOUSE + TOUCH POINTER + KEYBOARD)
+      // =========================================================================
+      function getCanvasPoint(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: clientX - rect.left,
+          y: clientY - rect.top
+        };
+      }
+
+      function findButtonAt(px, py) {
+        for (let i = uiButtons.length - 1; i >= 0; i--) {
+          const b = uiButtons[i];
+          if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) {
+            return b;
+          }
+        }
+        return null;
+      }
+
+      function findTubeAt(px, py) {
+        for (let i = 0; i < tubeLayouts.length; i++) {
+          const lay = tubeLayouts[i];
+          const vis = tubeVis[i];
+          if (!lay || !vis) continue;
+          const padX = Math.max(8, lay.w * 0.16);
+          const padY = Math.max(10, lay.h * 0.08);
+          const halfW = lay.w * 0.5 + padX;
+          const halfH = lay.h * 0.5 + padY;
+          if (
+            px >= vis.x - halfW &&
+            px <= vis.x + halfW &&
+            py >= vis.y - halfH &&
+            py <= vis.y + halfH
+          ) {
+            return i;
+          }
+        }
+        return -1;
+      }
+
+      // Extra iOS WebKit / Safari audio unlock listeners
+      canvas.addEventListener('touchstart', () => {
+        if (!isPaused) AudioEngine.unlock();
+      }, { passive: true });
+
+      canvas.addEventListener('touchend', () => {
+        if (!isPaused) AudioEngine.unlock();
+      }, { passive: true });
+
+      canvas.addEventListener('mousedown', () => {
+        if (!isPaused) AudioEngine.unlock();
+      }, { passive: true });
+
+      canvas.addEventListener('pointerdown', (e) => {
+        if (isPaused) return;
+        AudioEngine.unlock();
+        try {
+          canvas.focus({ preventScroll: true });
+        } catch (_) {}
+
+        const pt = getCanvasPoint(e.clientX, e.clientY);
+        const btn = findButtonAt(pt.x, pt.y);
+        if (btn) {
+          if (btn.disabled) {
+            AudioEngine.playInvalid();
+            return;
+          }
+          if (typeof btn.onClick === 'function') {
+            btn.onClick();
+          }
+          return;
+        }
+
+        if (screen === 'playing') {
+          if (pourLockTimer > 0 || pourAnim.active) return;
+          const tIdx = findTubeAt(pt.x, pt.y);
+          if (tIdx !== -1) {
+            interactWithTube(tIdx);
+          } else if (selectedTube !== -1) {
+            selectedTube = -1;
+            AudioEngine.playDeselect();
+          }
+        }
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (isPaused) return;
+        const pt = getCanvasPoint(e.clientX, e.clientY);
+        const btn = findButtonAt(pt.x, pt.y);
+        hoverButtonId = btn ? btn.id : null;
+        if (screen === 'playing' && !btn) {
+          const tIdx = findTubeAt(pt.x, pt.y);
+          canvas.style.cursor = (tIdx !== -1) ? 'pointer' : 'default';
+        } else {
+          canvas.style.cursor = (btn && !btn.disabled) ? 'pointer' : 'default';
+        }
+      });
+
+      canvas.addEventListener('pointercancel', () => {
+        hoverButtonId = null;
+      });
+
+      // Prevent elastic bounce scrolling on touch devices
+      document.addEventListener('touchmove', (e) => {
+        e.preventDefault();
+      }, { passive: false });
+
+      function moveTubeFocusRow(dirY) {
+        if (tubeRows.length <= 1) return;
+        let curRow = 0;
+        for (let r = 0; r < tubeRows.length; r++) {
+          if (tubeRows[r].indexOf(focusTubeIndex) !== -1) {
+            curRow = r;
+            break;
+          }
+        }
+        const nextRow = (curRow + dirY + tubeRows.length) % tubeRows.length;
+        const targetRow = tubeRows[nextRow];
+        const curCx = tubeLayouts[focusTubeIndex] ? tubeLayouts[focusTubeIndex].cx : viewW * 0.5;
+        let bestIdx = targetRow[0];
+        let bestDist = Infinity;
+        for (let i = 0; i < targetRow.length; i++) {
+          const idx = targetRow[i];
+          const dist = Math.abs((tubeLayouts[idx] ? tubeLayouts[idx].cx : 0) - curCx);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        }
+        focusTubeIndex = bestIdx;
+      }
+
+      function activateFocusedButton() {
+        for (let i = 0; i < uiButtons.length; i++) {
+          if (uiButtons[i].focused && !uiButtons[i].disabled && typeof uiButtons[i].onClick === 'function') {
+            uiButtons[i].onClick();
+            return true;
+          }
+        }
+        return false;
+      }
+
+      window.addEventListener('keydown', (e) => {
+        if (isPaused) return;
+        AudioEngine.unlock();
+
+        if (screen === 'loading') return;
+
+        const key = e.key;
+
+        if (key === 'm' || key === 'M') {
+          e.preventDefault();
+          toggleSound();
+          return;
+        }
+
+        if (screen === 'menu') {
+          const count = 4;
+          if (key === 'ArrowUp' || key === 'w' || key === 'W') {
+            e.preventDefault();
+            menuFocusIndex = (menuFocusIndex - 1 + count) % count;
+            AudioEngine.playClick();
+          } else if (key === 'ArrowDown' || key === 's' || key === 'S' || key === 'Tab') {
+            e.preventDefault();
+            menuFocusIndex = (menuFocusIndex + (e.shiftKey ? -1 : 1) + count) % count;
+            AudioEngine.playClick();
+          } else if (key === 'Enter' || key === ' ') {
+            e.preventDefault();
+            activateFocusedButton();
+          }
+          return;
+        }
+
+        if (screen === 'levels') {
+          const cols = viewW >= 540 ? 6 : 5;
+          if (key === 'Escape') {
+            e.preventDefault();
+            AudioEngine.playClick();
+            screen = 'menu';
+            return;
+          }
+          if (key === 'Tab') {
+            e.preventDefault();
+            levelSelectFocus = (levelSelectFocus + (e.shiftKey ? -1 : 1) + (TOTAL_LEVELS + 1)) % (TOTAL_LEVELS + 1);
+            AudioEngine.playClick();
+          } else if (key === 'ArrowRight' || key === 'd' || key === 'D') {
+            e.preventDefault();
+            levelSelectFocus = levelSelectFocus >= TOTAL_LEVELS ? 0 : levelSelectFocus + 1;
+            AudioEngine.playClick();
+          } else if (key === 'ArrowLeft' || key === 'a' || key === 'A') {
+            e.preventDefault();
+            levelSelectFocus = levelSelectFocus <= 0 ? TOTAL_LEVELS : levelSelectFocus - 1;
+            AudioEngine.playClick();
+          } else if (key === 'ArrowDown' || key === 's' || key === 'S') {
+            e.preventDefault();
+            if (levelSelectFocus === 0) levelSelectFocus = 1;
+            else if (levelSelectFocus + cols <= TOTAL_LEVELS) levelSelectFocus += cols;
+            else levelSelectFocus = 0;
+            AudioEngine.playClick();
+          } else if (key === 'ArrowUp' || key === 'w' || key === 'W') {
+            e.preventDefault();
+            if (levelSelectFocus === 0) levelSelectFocus = TOTAL_LEVELS;
+            else if (levelSelectFocus - cols >= 1) levelSelectFocus -= cols;
+            else levelSelectFocus = 0;
+            AudioEngine.playClick();
+          } else if (key === 'Enter' || key === ' ') {
+            e.preventDefault();
+            activateFocusedButton();
+          }
+          return;
+        }
+
+        if (screen === 'win' || screen === 'ending') {
+          const count = screen === 'win' ? 3 : 2;
+          if (key === 'Escape') {
+            e.preventDefault();
+            AudioEngine.playClick();
+            screen = 'menu';
+            return;
+          }
+          if (key === 'ArrowUp' || key === 'w' || key === 'W' || (key === 'Tab' && e.shiftKey)) {
+            e.preventDefault();
+            modalFocusIndex = (modalFocusIndex - 1 + count) % count;
+            AudioEngine.playClick();
+          } else if (key === 'ArrowDown' || key === 's' || key === 'S' || key === 'Tab') {
+            e.preventDefault();
+            modalFocusIndex = (modalFocusIndex + 1) % count;
+            AudioEngine.playClick();
+          } else if (key === 'Enter' || key === ' ') {
+            e.preventDefault();
+            activateFocusedButton();
+          }
+          return;
+        }
+
+        if (screen === 'playing') {
+          if (key === 'Escape') {
+            e.preventDefault();
+            if (selectedTube !== -1) {
+              selectedTube = -1;
+              AudioEngine.playDeselect();
+            } else if (focusMode === 'hud') {
+              focusMode = 'tubes';
+            } else {
+              AudioEngine.playClick();
+              screen = 'menu';
+            }
+            return;
+          }
+
+          if (key === 'z' || key === 'Z' || key === 'Backspace') {
+            e.preventDefault();
+            performUndo();
+            return;
+          }
+          if (key === 'r' || key === 'R') {
+            e.preventDefault();
+            performRestart();
+            return;
+          }
+          if (key === 'k' || key === 'K') {
+            e.preventDefault();
+            toggleSymbols();
+            return;
+          }
+
+          if (key === 'Tab') {
+            e.preventDefault();
+            const totalHud = Math.max(1, hudButtonCount);
+            if (focusMode === 'tubes') {
+              focusMode = 'hud';
+              hudFocusIndex = e.shiftKey ? totalHud - 1 : 0;
+            } else {
+              if (!e.shiftKey) {
+                if (hudFocusIndex + 1 < totalHud) hudFocusIndex++;
+                else focusMode = 'tubes';
+              } else {
+                if (hudFocusIndex - 1 >= 0) hudFocusIndex--;
+                else focusMode = 'tubes';
+              }
+            }
+            AudioEngine.playClick();
+            return;
+          }
+
+          // Quick select keys 1..9, 0
+          if (/^[0-9]$/.test(key)) {
+            e.preventDefault();
+            const idx = key === '0' ? 9 : (parseInt(key, 10) - 1);
+            if (idx < tubes.length) {
+              interactWithTube(idx);
+            }
+            return;
+          }
+
+          if (focusMode === 'hud') {
+            const totalHud = Math.max(1, hudButtonCount);
+            if (key === 'ArrowRight' || key === 'd' || key === 'D') {
+              e.preventDefault();
+              hudFocusIndex = (hudFocusIndex + 1) % totalHud;
+              AudioEngine.playClick();
+            } else if (key === 'ArrowLeft' || key === 'a' || key === 'A') {
+              e.preventDefault();
+              hudFocusIndex = (hudFocusIndex - 1 + totalHud) % totalHud;
+              AudioEngine.playClick();
+            } else if (key === 'ArrowDown' || key === 's' || key === 'S') {
+              e.preventDefault();
+              focusMode = 'tubes';
+              AudioEngine.playClick();
+            } else if (key === 'Enter' || key === ' ') {
+              e.preventDefault();
+              activateFocusedButton();
+            }
+            return;
+          }
+
+          // Tube grid navigation
+          const len = tubes.length;
+          if (len === 0) return;
+
+          if (key === 'ArrowRight' || key === 'd' || key === 'D') {
+            e.preventDefault();
+            focusTubeIndex = (focusTubeIndex + 1) % len;
+          } else if (key === 'ArrowLeft' || key === 'a' || key === 'A') {
+            e.preventDefault();
+            focusTubeIndex = (focusTubeIndex - 1 + len) % len;
+          } else if (key === 'ArrowUp' || key === 'w' || key === 'W') {
+            e.preventDefault();
+            moveTubeFocusRow(-1);
+          } else if (key === 'ArrowDown' || key === 's' || key === 'S') {
+            e.preventDefault();
+            moveTubeFocusRow(1);
+          } else if (key === 'Enter' || key === ' ') {
+            e.preventDefault();
+            interactWithTube(focusTubeIndex);
+          }
+        }
+      });
+
+      // =========================================================================
+      // 13. YOUTUBE PLAYABLES PAUSE / RESUME / AUDIO HOOKS & SINGLE RAF LOOP
+      // =========================================================================
+      function pauseGame() {
+        if (isPaused) return;
+        isPaused = true;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        AudioEngine.syncState();
+      }
+
+      function resumeGame() {
+        if (!isPaused) return;
+        isPaused = false;
+        lastTime = performance.now();
+        AudioEngine.syncState();
+        while (resumeCallbacks.length > 0) {
+          const cb = resumeCallbacks.shift();
+          requestAnimationFrame(cb);
+        }
+        if (rafId === null) {
+          rafId = requestAnimationFrame(gameLoop);
+        }
+      }
+
+      if (HAS_YT && ytgame.system) {
+        if (typeof ytgame.system.onPause === 'function') {
+          ytgame.system.onPause(() => pauseGame());
+        }
+        if (typeof ytgame.system.onResume === 'function') {
+          ytgame.system.onResume(() => resumeGame());
+        }
+        if (typeof ytgame.system.onAudioEnabledChange === 'function') {
+          ytgame.system.onAudioEnabledChange((enabled) => {
+            ytAudioEnabled = Boolean(enabled);
+            AudioEngine.syncState();
+          });
+        }
+      }
+
+      function gameLoop(now) {
+        if (isPaused) {
+          rafId = null;
+          return;
+        }
+
+        const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+
+        // Transition out of loading only after firstFrameReady has fired AND loadData completed
+        if (firstFrameSent && isDataLoaded && screen === 'loading') {
+          screen = 'menu';
+          menuFocusIndex = 0;
+        }
+
+        update(dt);
+        render();
+
+        // 1. Send firstFrameReady() strictly ONCE after first actual Canvas frame
+        if (!firstFrameSent) {
+          firstFrameSent = true;
+          if (HAS_YT && ytgame.game && typeof ytgame.game.firstFrameReady === 'function') {
+            try {
+              ytgame.game.firstFrameReady();
+            } catch (_) {}
+          }
+        }
+
+        // 2. Send gameReady() strictly ONCE after loading is finished & interactive Menu is drawn
+        if (screen === 'menu' && isDataLoaded && !gameReadySent) {
+          gameReadySent = true;
+          if (HAS_YT && ytgame.game && typeof ytgame.game.gameReady === 'function') {
+            try {
+              ytgame.game.gameReady();
+            } catch (_) {}
+          }
+        }
+
+        rafId = requestAnimationFrame(gameLoop);
+      }
+
+      // Boot sequence
+      loadGameData();
+      lastTime = performance.now();
+      rafId = requestAnimationFrame(gameLoop);
+    })();
+  </script>
+</body>
+</html>
+
